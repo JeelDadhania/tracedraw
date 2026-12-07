@@ -17,7 +17,6 @@ use crate::riff::{Chunk, Tree};
 use crate::text::{self, RunStyle, StyleRec};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use tracedraw_core::icc::Intent;
 use tracedraw_core::{
     document::{
         Corners, EllipseArc, Layer, LeadingUnit, Page, ParagraphStyle, Shape, ShapeKind, TextAlign,
@@ -82,16 +81,52 @@ pub fn set_free_ram(bytes: u64) {
     FREE_RAM.store(bytes, Ordering::Relaxed);
 }
 
-/// Colour Management's say on how CMYK pictures are read (#5450): the
-/// profile for a file that carries none (empty: the built-in press model),
-/// the rendering intent and black point compensation.
-static CMYK_SETTINGS: std::sync::Mutex<(Vec<u8>, Intent, bool)> =
-    std::sync::Mutex::new((Vec::new(), Intent::RelativeColorimetric, false));
+/// The CMYK profile Colour Management names, for CMYK pictures in a file
+/// that carries none (#5450): set by the program before it opens a file.
+static FALLBACK_CMYK: std::sync::RwLock<Option<std::sync::Arc<Vec<u8>>>> =
+    std::sync::RwLock::new(None);
 
-pub fn set_cmyk_settings(profile: Vec<u8>, intent: Intent, black_point: bool) {
-    if let Ok(mut s) = CMYK_SETTINGS.lock() {
-        *s = (profile, intent, black_point);
-    }
+pub fn set_fallback_cmyk_profile(data: Option<Vec<u8>>) {
+    *FALLBACK_CMYK.write().unwrap_or_else(|e| e.into_inner()) = data.map(std::sync::Arc::new);
+}
+
+/// Colour Management's rendering intent and black point compensation,
+/// for CMYK pictures as for the CMYK colours (#5450).
+static PICTURE_INTENT: std::sync::RwLock<(tracedraw_core::icc::Intent, bool)> =
+    std::sync::RwLock::new((tracedraw_core::icc::Intent::RelativeColorimetric, false));
+
+pub fn set_cmyk_picture_intent(intent: tracedraw_core::icc::Intent, black_point: bool) {
+    *PICTURE_INTENT.write().unwrap_or_else(|e| e.into_inner()) = (intent, black_point);
+}
+
+/// A table from `p`'s inks to the screen, with that intent.
+fn picture_lut(p: &tracedraw_core::icc::Profile) -> Option<tracedraw_core::icc::CmykLut> {
+    let (intent, black_point) = *PICTURE_INTENT.read().unwrap_or_else(|e| e.into_inner());
+    let srgb = tracedraw_core::icc::Profile::srgb();
+    let t = tracedraw_core::icc::Transform::new(p, &srgb, intent, black_point)?;
+    tracedraw_core::icc::CmykLut::new(&t)
+}
+
+/// CMYK to RGB for the pictures of a file with no CMYK profile of its
+/// own: through Colour Management's profile when one is set, else the
+/// built-in press model the drawing's CMYK colours show with, so that a
+/// picture matches the objects round it. One minus the ink times one
+/// minus the black made them far brighter, golds a strong yellow and
+/// rich blacks flat (#5450).
+fn fallback_cmyk_lut() -> Option<tracedraw_core::icc::CmykLut> {
+    let data = FALLBACK_CMYK
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let from_profile = data
+        .and_then(|b| tracedraw_core::icc::Profile::parse(&b).ok())
+        .filter(|p| p.color_space() == tracedraw_core::icc::ColorSpace::Cmyk)
+        .and_then(|p| picture_lut(&p));
+    from_profile.or_else(|| {
+        tracedraw_core::icc::CmykLut::with_points(tracedraw_core::icc::CmykLut::POINTS, |[c, m, y, k]| {
+            Some(tracedraw_core::Color::Cmyk { c, m, y, k }.to_rgb_f32_builtin())
+        })
+    })
 }
 
 /// Bytes the pictures of one file may take once decoded. `free_ram` 0
@@ -925,8 +960,7 @@ pub fn parse_document(tree: &Tree, main: &[u8], version: Version) -> (Document, 
 
 /// [`parse_document`] with the CMYK profile the file carries (an ICC
 /// profile's bytes): CMYK bitmaps are converted to RGB through it, else
-/// through [`set_cmyk_settings`]'s, else with the press model that
-/// CMYK fills show with.
+/// with the plain formula.
 pub fn parse_document_with(
     tree: &Tree,
     main: &[u8],
@@ -1022,14 +1056,9 @@ pub(crate) fn parse_document_kept_data(
         ctx.static_ids = Some(HashMap::new());
     }
     ctx.report.version = Some(version);
-    let usable = |b: &[u8]| {
-        tracedraw_core::icc::Profile::parse(b)
-            .ok()
-            .filter(|p| p.color_space() == tracedraw_core::icc::ColorSpace::Cmyk)
-    };
     ctx.cmyk_profile = cmyk_profile
-        .and_then(usable)
-        .or_else(|| usable(&CMYK_SETTINGS.lock().ok()?.0));
+        .and_then(|b| tracedraw_core::icc::Profile::parse(b).ok())
+        .filter(|p| p.color_space() == tracedraw_core::icc::ColorSpace::Cmyk);
 
     // The `vrsn` chunk carries the version as a number (1300 = version 13, 801 =
     // CDR 8 bidi); prefer it over the form-type letter when it is sane.
@@ -7194,23 +7223,10 @@ impl<'a> Ctx<'a> {
             .iter()
             .any(|d| bitmap_header(d, v).is_some_and(|h| h.model == BITMAP_CMYK && h.bpp == 32));
         if cmyk && self.cmyk_lut.is_none() {
-            use tracedraw_core::icc::{CmykLut, Profile, Transform};
-            let (intent, black_point) = CMYK_SETTINGS
-                .lock()
-                .map(|s| (s.1, s.2))
-                .unwrap_or_default();
-            self.cmyk_lut = self
-                .cmyk_profile
-                .as_ref()
-                .and_then(|p| {
-                    let t = Transform::new(p, &Profile::srgb(), intent, black_point)?;
-                    CmykLut::new(&t)
-                })
-                .or_else(|| {
-                    CmykLut::with_points(CmykLut::POINTS, |[c, m, y, k]| {
-                        Some(tracedraw_core::Color::Cmyk { c, m, y, k }.to_rgb_f32_builtin())
-                    })
-                });
+            self.cmyk_lut = self.cmyk_profile.as_ref().and_then(picture_lut);
+            if self.cmyk_profile.is_none() {
+                self.cmyk_lut = fallback_cmyk_lut();
+            }
         }
         let lut = self.cmyk_lut.as_ref();
         let available = FREE_RAM.load(Ordering::Relaxed);
@@ -13173,19 +13189,25 @@ pub(crate) mod tests {
             panic!("a bitmap");
         };
         let raw = raw_rows(png);
-        // Without a profile: the colours CMYK fills show with (#5450).
-        let fill = |c, k| {
-            let [r, g, b] = tracedraw_core::Color::Cmyk { c, m: 0.0, y: 0.0, k }
+        // Without a profile: as the drawing's CMYK colours show, through
+        // the built-in press model; one minus the ink times one minus the
+        // black made a full cyan (0, 255, 255) and pictures far brighter
+        // than the objects round them (#5450).
+        let press = |c: f32, k: f32| {
+            tracedraw_core::Color::Cmyk { c, m: 0.0, y: 0.0, k }
                 .to_rgb_f32_builtin()
-                .map(|v| (v * 255.0).round() as i32);
-            [r, g, b, 255]
+                .map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as i32)
         };
-        for (at, want) in [(1, fill(1.0, 0.0)), (5, fill(0.0, 128.0 / 255.0))] {
-            for (&got, want) in raw[at..at + 4].iter().zip(want) {
-                // The table is interpolated between its grid points.
-                assert!((i32::from(got) - want).abs() <= 3, "{got} vs {want}");
-            }
-        }
+        let near = |got: &[u8], want: [i32; 3]| {
+            got[..3]
+                .iter()
+                .zip(want)
+                .all(|(g, w)| (*g as i32 - w).abs() <= 2)
+                && got[3] == 255
+        };
+        assert!(near(&raw[1..5], press(1.0, 0.0)), "{:?} {:?}", &raw[1..5], press(1.0, 0.0));
+        assert!(near(&raw[5..9], press(0.0, 128.0 / 255.0)), "{:?}", &raw[5..9]);
+        assert_ne!(&raw[1..5], &[0, 255, 255, 255]);
         // The ink bytes are kept for separations (#1659): one grey plane
         // per ink, cyan, magenta, yellow, black, fitting the pixels.
         let inks = first_shape(&doc).picture_inks.clone().expect("inks kept");
@@ -13195,15 +13217,20 @@ pub(crate) mod tests {
             .flat_map(|row| [row[1], row[5]])
             .collect();
         assert_eq!(planes, [255, 0, 0, 0, 0, 0, 0, 128]);
-        // A file without a profile takes the one Colour Management set.
-        let icc = tracedraw_core::icc::test_profiles::lut16_cmyk_profile();
-        set_cmyk_settings(icc, Intent::Perceptual, false);
-        let (with_default, _) = parse(&riff(b"CDRD", &body), 13);
-        set_cmyk_settings(Vec::new(), Intent::default(), false);
-        let ShapeKind::Bitmap { png: other, .. } = &first_shape(&with_default).kind else {
-            panic!("a bitmap");
-        };
-        assert_ne!(raw_rows(other), raw);
+        // The rendering intent reaches the pictures: on a paper darker than
+        // white, absolute colorimetric shows its shade.
+        use tracedraw_core::icc::{test_profiles as tp, Intent};
+        let icc = tp::Builder::new(b"prtr", b"CMYK", b"Lab ", 2)
+            .tag(b"wtpt", tp::xyz_tag([0.77, 0.8, 0.66]))
+            .tag(b"A2B0", tp::lut16_cmyk_lab_tag())
+            .build();
+        let profile = tracedraw_core::icc::Profile::parse(&icc).unwrap();
+        let ink = [0.2, 0.1, 0.1, 0.0];
+        let relative = picture_lut(&profile).unwrap().eval(ink);
+        set_cmyk_picture_intent(Intent::AbsoluteColorimetric, false);
+        let absolute = picture_lut(&profile).unwrap().eval(ink);
+        set_cmyk_picture_intent(Intent::default(), false);
+        assert_ne!(relative, absolute);
         // Through a table, the table decides.
         let lut =
             tracedraw_core::icc::CmykLut::with_points(3, |[c, _, _, k]| Some([1.0 - c, 0.5, k]))

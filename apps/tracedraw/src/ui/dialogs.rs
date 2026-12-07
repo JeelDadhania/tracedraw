@@ -1470,6 +1470,16 @@ pub use crate::ui::font_manager::FontManagerState;
 
 pub use crate::ui::palette_editor::PaletteEditorState;
 
+/// The answer to File > Revert's question (#5442): yes reads the saved
+/// drawing again, dropping the changes; no keeps them. The question goes
+/// either way.
+pub fn answer_revert(app: &mut App, yes: bool) {
+    app.dialog = Dialog::None;
+    if yes {
+        app.revert();
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Dialog {
     None,
@@ -1687,6 +1697,9 @@ pub enum Dialog {
     /// Reset every preference to the defaults? (F8 while TraceDraw
     /// starts, Options > Global.)
     ConfirmResetSettings,
+    /// File > Revert asks first: it drops every change since the drawing
+    /// was saved, and Undo cannot bring them back (#5442).
+    ConfirmRevert,
     /// TraceDraw stopped responding (this run, or the last one, which was
     /// ended) or the last run ended with an error: send the report?
     /// (hang_watch.rs)
@@ -3722,6 +3735,22 @@ pub fn show(app: &mut App, ctx: &Context) {
                     }
                 }
                 Some(_) => close = true,
+                None => {}
+            }
+        }
+        Dialog::ConfirmRevert => {
+            let text = trf("dialog.revert_question", &[("name", &app.document_name())]);
+            let (revert, cancel) = (tr("menu.file.revert"), tr("dialog.cancel"));
+            match crate::ui::chrome::message_box(
+                ctx,
+                crate::ui::chrome::MessageIcon::Question,
+                &text,
+                &[&revert, &cancel],
+            ) {
+                Some(pick) => {
+                    answer_revert(app, pick == 0);
+                    return;
+                }
                 None => {}
             }
         }
@@ -11240,6 +11269,7 @@ pub(crate) mod tests {
                 reason: "content/riffData.cdr: Invalid checksum".into(),
             },
             Dialog::ConfirmResetSettings,
+            Dialog::ConfirmRevert,
             Dialog::Updates,
             Dialog::Benchmark,
             Dialog::Plugins,
@@ -13116,8 +13146,9 @@ fn edit_text_box(
                     // does not move to the OK button (#3372).
                     .lock_focus(true)
                     // A white page: dark characters stay readable in the
-                    // dark theme.
-                    .background_color(egui::Color32::WHITE)
+                    // dark theme; mostly white or pale characters get a
+                    // dark grey one, or they could not be seen (#5449).
+                    .background_color(edit_text_paper(&shown, ink))
                     .layouter(&mut layouter),
             );
         });
@@ -13263,6 +13294,29 @@ fn span_ink(
         Some(tracedraw_core::Fill::Solid(c)) => *c,
         Some(_) => tracedraw_core::Color::BLACK,
         None => ink.unwrap_or(tracedraw_core::Color::BLACK),
+    }
+}
+
+/// The Edit Text box's background: white, or dark grey when most of the
+/// characters are so pale that they would not show on white (#5449).
+fn edit_text_paper(
+    spans: &[tracedraw_core::TextSpan],
+    ink: Option<tracedraw_core::Color>,
+) -> egui::Color32 {
+    let (mut pale, mut all) = (0usize, 0usize);
+    for sp in spans {
+        let n = sp.text.chars().filter(|c| !c.is_whitespace()).count();
+        let c = span_color(sp, ink);
+        let luma = 0.2126 * f32::from(c.r()) + 0.7152 * f32::from(c.g()) + 0.0722 * f32::from(c.b());
+        if luma > 0.8 * 255.0 {
+            pale += n;
+        }
+        all += n;
+    }
+    if all > 0 && pale * 2 > all {
+        egui::Color32::from_gray(110)
+    } else {
+        egui::Color32::WHITE
     }
 }
 
@@ -13612,6 +13666,29 @@ mod edit_text_tests {
         assert_eq!(span_ink(&span, Some(cmyk)), cmyk);
         span.fill = Some(tracedraw_core::Fill::Solid(cmyk));
         assert_eq!(span_ink(&span, None), cmyk);
+    }
+
+    /// White or pale text shows on a dark grey box, so it can be read;
+    /// dark text, and text mostly dark, keeps the white one (#5449).
+    #[test]
+    fn white_text_gets_a_dark_edit_text_box() {
+        let white = Some(tracedraw_core::Fill::Solid(tracedraw_core::Color::WHITE));
+        let mut a = TextSpan::new("White words", "Sans", 12.0);
+        a.fill = white.clone();
+        assert_ne!(edit_text_paper(&[a.clone()], None), egui::Color32::WHITE);
+        // The text's own colour unset, the object's white ink.
+        let plain = TextSpan::new("White words", "Sans", 12.0);
+        assert_ne!(
+            edit_text_paper(&[plain.clone()], Some(tracedraw_core::Color::WHITE)),
+            egui::Color32::WHITE
+        );
+        assert_eq!(edit_text_paper(&[plain.clone()], None), egui::Color32::WHITE);
+        // Mostly black: white stays.
+        let black = TextSpan::new("a long black sentence", "Sans", 12.0);
+        let mut w = TextSpan::new("hi", "Sans", 12.0);
+        w.fill = white;
+        assert_eq!(edit_text_paper(&[black, w], None), egui::Color32::WHITE);
+        assert_eq!(edit_text_paper(&[], None), egui::Color32::WHITE);
     }
 
     /// Change Case in the box changes only the selected characters, each

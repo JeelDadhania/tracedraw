@@ -45,7 +45,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 pub use container::{Container, Version};
-pub use parse::{parse_document, parse_document_with, set_cmyk_settings, ParseReport};
+pub use parse::{parse_document, parse_document_with, ParseReport};
 pub use tracedraw_cdr_format::raw::{self, RawTable};
 pub use tracedraw_cdr_format::{eot, loda, ole, riff, Error, Result};
 
@@ -249,6 +249,20 @@ pub fn set_open_ram(free: u64) {
         1 << 30
     };
     riff::set_inflate_total_cap(cap);
+}
+
+/// The CMYK profile (ICC bytes) CMYK pictures show through when the file
+/// carries none; `None`: the built-in press model (#5450). Call this
+/// before [`open_bytes`].
+pub fn set_fallback_cmyk_profile(data: Option<Vec<u8>>) {
+    parse::set_fallback_cmyk_profile(data);
+}
+
+/// The rendering intent and black point compensation CMYK pictures are
+/// read with, as Colour Management shows CMYK colours (#5450). Call this
+/// before [`open_bytes`].
+pub fn set_cmyk_picture_intent(intent: tracedraw_core::icc::Intent, black_point: bool) {
+    parse::set_cmyk_picture_intent(intent, black_point);
 }
 
 /// [`open_bytes`] that also hands back the records the reader left

@@ -4823,22 +4823,7 @@ impl App {
     pub fn apply_color_settings(&mut self) {
         use tracedraw_core::color::{engine, IccEngine};
         use tracedraw_core::icc::{Intent, Profile};
-        // CMYK pictures of a `.cdr` are read as its fills show (#5450).
-        // With no profile chosen, the shipped one with the perceptual
-        // intent.
         let c = &self.settings.color;
-        let unchosen = self.cmyk_left_to_default();
-        if unchosen {
-            let bundled = crate::color_policy::BUNDLED_CMYK.to_vec();
-            tracedraw_cdr::set_cmyk_settings(bundled, Intent::Perceptual, false);
-        } else {
-            let chosen = self.settings_cmyk_profile().filter(|_| !c.builtin_engine);
-            tracedraw_cdr::set_cmyk_settings(
-                chosen.map(|p| p.data.to_vec()).unwrap_or_default(),
-                Intent::from_name(&c.intent).unwrap_or_default(),
-                c.black_point_compensation,
-            );
-        }
         let load = |path: &str| -> Option<Profile> {
             if path.is_empty() {
                 return None;
@@ -4857,13 +4842,30 @@ impl App {
         let cmyk = carried_cmyk_profile(self.doc())
             .filter(|_| c.open_cmyk == 0)
             .or_else(|| load(&c.cmyk_profile_path));
-        // As for its pictures: a drawing's own profile, none chosen here.
+        // With no profile chosen, the shipped one with the perceptual
+        // intent, for a drawing that carries a profile and for pictures.
+        let unchosen = self.cmyk_left_to_default();
         let (intent, bpc) = if unchosen && carried.is_some() {
             (Intent::Perceptual, false)
         } else {
             let chosen = Intent::from_name(&c.intent).unwrap_or_default();
             (chosen, c.black_point_compensation)
         };
+        // CMYK pictures of a `.cdr` file that carries no profile are read
+        // through the settings' one too, as its CMYK colours show (#5450).
+        let fallback = if unchosen {
+            Some(crate::color_policy::BUNDLED_CMYK.to_vec())
+        } else {
+            (!c.builtin_engine)
+                .then(|| crate::files::read(std::path::Path::new(&c.cmyk_profile_path)).ok())
+                .flatten()
+        };
+        tracedraw_cdr::set_fallback_cmyk_profile(fallback);
+        if unchosen {
+            tracedraw_cdr::set_cmyk_picture_intent(Intent::Perceptual, false);
+        } else {
+            tracedraw_cdr::set_cmyk_picture_intent(intent, bpc);
+        }
         self.color_profile_key = carried.map(|p| std::sync::Arc::as_ptr(&p.data) as usize);
         tracedraw_core::color::engine::set_map_gray_to_black(c.map_gray_to_black);
         self.gray_gain_key = self.gray_dot_gain();

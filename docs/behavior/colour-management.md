@@ -152,20 +152,6 @@ installs the right one. `tracedraw-cli` renders and exports through the
 drawing's profile too (relative colorimetric, no black point
 compensation).
 
-The CMYK pictures of a `.cdr` file are turned into screen colours as the
-file opens (#5450): through the file's profile; without one through the
-CMYK profile file of Colour Management (unless the built-in engine is
-chosen); else with the shipped profile (below) in the app, or the press
-model in `tracedraw-cli`. The rendering intent and black point
-compensation of Colour Management apply to them as to fills.
-
-The app ships ECI's ISO Coated v2 profile. While no CMYK profile file is
-chosen (and the built-in engine is not), File > Open gives a `.cdr` drawing
-without a profile that one (saved with the drawing like any other), and a
-drawing carrying a profile shows with the perceptual intent, without black
-point compensation. New drawings are unchanged. Changing these settings
-afterwards does not redo an open drawing's pictures.
-
 ## Convert Colors
 
 Tools > Convert Colors (#972) turns every colour of the selected objects,
@@ -198,7 +184,19 @@ the symbols too); Convert spot colors too (off).
   stay. Image > Color Mode > RGB Color and CMYK Color do the same for the
   selected bitmaps and tick the mode they are in; the status line names
   it ("Bitmap 600 x 400 px (CMYK)"). A `.cdr` CMYK picture (colour
-  model 3) opens in the CMYK mode; `.tdraw` files keep it. Saving `.cdr`
+  model 3) opens in the CMYK mode; `.tdraw` files keep it. Its pixels
+  come through the CMYK profile the file carries; a file with none
+  takes the default CMYK profile loaded here, else the built-in press
+  model the drawing's CMYK colours show with, so a picture matches the
+  objects round it (#5450; one minus the ink times one minus the black
+  made pictures brighter and yellower than in the program that saved
+  them). The rendering intent and black point compensation chosen here
+  apply to pictures as to colours, as the file opens. This app also ships
+  ECI's ISO Coated v2 profile: while no CMYK profile file is chosen (and
+  the built-in engine is not), File > Open gives a `.cdr` drawing without
+  a profile that one, and it and its pictures show with the perceptual
+  intent without black point compensation; new drawings are unchanged.
+  Saving `.cdr`
   writes every picture's RGB pixels still (the 32-bit CMYK record is
   read, but no file of ours confirms its header to write it).
 - The status line says how many colours changed; with none to change (or
