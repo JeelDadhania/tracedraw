@@ -6,6 +6,7 @@ full, row-by-row status.
 
 ## Unreleased
 
+- .cdr: CMYK pictures are read with the rendering intent and black point compensation chosen in Colour Management, as the drawing's CMYK colours show; they were always converted relative colorimetric without compensation (#5450).
 - .cdr: CMYK pictures in a file saved without its colour profile show through the default CMYK profile loaded in Colour Management, else as the drawing's CMYK colours do; they were converted with a plain formula and looked brighter and yellower, gold tones most of all, than in the program that saved the file (#5450).
 - Show Text Frames: only the frames reaching the window are worked out and drawn; with many paragraph frames on a page, panning a zoomed-in view laid out and dashed every frame, seen or not (#5466).
 - Curve Text: the Pick tool moves a curved text (a circle, arch, bowl or wave) as a whole; a drag only changed its offset and distance along its own curve, so it could not be moved to another place on the page (#5438).
