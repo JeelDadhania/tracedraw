@@ -26,6 +26,7 @@ licensed MIT OR Apache-2.0. Regenerate from the repository root with
 
 | Asset | Path | Author and source | License |
 |---|---|---|---|
+| ISO Coated v2 (ECI) CMYK profile, unchanged | `apps/tracedraw/assets/color/` | Copyright 2000-2006 Heidelberger Druckmaschinen AG; distributed by ECI (eci.org) | Free to redistribute with its licence, not to be edited or charged for, see `ISOcoated_v2-LICENSE.txt` next to it |
 | Selawik Regular and Bold (interface font) | `apps/tracedraw/assets/fonts/` | Copyright 2015 Microsoft Corporation, the open-source Selawik project | SIL Open Font License 1.1, see `Selawik-OFL.txt` next to the fonts |
 | Fonts the trace compares small print with: 53 faces of 26 families (Inter, Montserrat, Poppins, Roboto, Open Sans and others), cut down to the capitals and figures | `apps/tracedraw/assets/fonts/trace/` | Their project authors, each copyright notice listed in `FONTS.md` there; fetched from the Google Fonts service by `scripts/fetch_trace_fonts.py` | SIL Open Font License 1.1, see `OFL.txt` next to the fonts |
 | TestSymbol (test font: Selawik Regular's "A", "B", "C" and space, renamed and re-mapped to a symbol character map at U+F020 to U+F043) | `crates/text/testdata/` | Copyright 2015 Microsoft Corporation, the open-source Selawik project | SIL Open Font License 1.1, see `apps/tracedraw/assets/fonts/Selawik-OFL.txt` |

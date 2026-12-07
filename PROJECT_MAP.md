@@ -89,8 +89,10 @@ the `Command` variant or the English string in `lang/en.toml`.
 
 ## Build and test
 
-CI pins Rust 1.97.0; this PC has only stable 1.99.0 (2026-12-07) and has no
-`target/` yet, so nothing has been built here.
+CI pins Rust 1.97.0; this PC has only stable 1.99.0. The build works
+(2026-12-07), with some deprecation warnings and `cargo fmt --check` diffs
+from the newer toolchain: do not reformat whole files. The first app test
+build takes well over 10 minutes, so run it in the background.
 
 ```text
 cargo run -p tracedraw

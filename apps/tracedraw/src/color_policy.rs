@@ -235,6 +235,14 @@ pub fn cmyk_converter(
     })
 }
 
+/// ECI's ISO Coated v2 profile, shipped so that a `.cdr` file saved without
+/// a profile shows the same on every computer (#5450).
+pub const BUNDLED_CMYK: &[u8] = include_bytes!("../assets/color/ISOcoated_v2_eci.icc");
+
+/// Its licence, which has to travel with it.
+#[used]
+static BUNDLED_CMYK_LICENSE: &str = include_str!("../assets/color/ISOcoated_v2-LICENSE.txt");
+
 /// A profile from its file (`None` for an empty or unreadable path).
 pub fn load(path: &str) -> Option<Profile> {
     if path.is_empty() {
@@ -245,6 +253,23 @@ pub fn load(path: &str) -> Option<Profile> {
 }
 
 impl App {
+    /// No CMYK profile file chosen in Colour Management, and not the
+    /// built-in engine: `.cdr` drawings take the shipped profile.
+    pub fn cmyk_left_to_default(&self) -> bool {
+        self.settings.color.cmyk_profile_path.is_empty() && !self.settings.color.builtin_engine
+    }
+
+    /// Give an opened `.cdr` drawing that carries no CMYK profile the
+    /// shipped one, unless one is chosen.
+    pub fn assign_bundled_cmyk(&self, doc: &mut tracedraw_core::Document) {
+        if doc.cmyk_profile.is_none() && self.cmyk_left_to_default() {
+            doc.cmyk_profile = Some(tracedraw_core::DocumentProfile::new(
+                "ISO Coated v2 (ECI)",
+                BUNDLED_CMYK.to_vec(),
+            ));
+        }
+    }
+
     /// Assign or convert the active drawing's profiles. With `convert`,
     /// CMYK colours are converted from the drawing's CMYK profile to the
     /// new one so they look the same; otherwise the values stay and only
@@ -432,6 +457,25 @@ impl FoundOrName {
 mod tests {
     use super::*;
     use tracedraw_core::icc::test_profiles as tp;
+
+    #[test]
+    fn a_cdr_without_a_profile_takes_the_shipped_one() {
+        let mut app = App::headless();
+        app.settings.color = Default::default();
+        let mut doc = app.doc().clone();
+        doc.cmyk_profile = None;
+        app.assign_bundled_cmyk(&mut doc);
+        let carried = doc.cmyk_profile.take().expect("assigned");
+        // A grey of a real drawing, as the program that made it shows it.
+        let p = Profile::parse(&carried.data).expect("profile");
+        let t = Transform::new(&p, &Profile::srgb(), Intent::Perceptual, false).expect("cmyk");
+        let rgb = t.cmyk_to_rgb([0.64, 0.56, 0.56, 0.33]).expect("rgb");
+        assert_eq!(rgb.map(|v| (v * 255.0).round() as u8), [81, 77, 76]);
+        // A chosen profile file wins.
+        app.settings.color.cmyk_profile_path = "chosen.icc".into();
+        app.assign_bundled_cmyk(&mut doc);
+        assert!(doc.cmyk_profile.is_none());
+    }
 
     #[test]
     fn fills_and_outlines_of_nested_shapes_are_recoloured() {

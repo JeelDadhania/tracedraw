@@ -152,6 +152,20 @@ installs the right one. `tracedraw-cli` renders and exports through the
 drawing's profile too (relative colorimetric, no black point
 compensation).
 
+The CMYK pictures of a `.cdr` file are turned into screen colours as the
+file opens (#5450): through the file's profile; without one through the
+CMYK profile file of Colour Management (unless the built-in engine is
+chosen); else with the shipped profile (below) in the app, or the press
+model in `tracedraw-cli`. The rendering intent and black point
+compensation of Colour Management apply to them as to fills.
+
+The app ships ECI's ISO Coated v2 profile. While no CMYK profile file is
+chosen (and the built-in engine is not), File > Open gives a `.cdr` drawing
+without a profile that one (saved with the drawing like any other), and a
+drawing carrying a profile shows with the perceptual intent, without black
+point compensation. New drawings are unchanged. Changing these settings
+afterwards does not redo an open drawing's pictures.
+
 ## Convert Colors
 
 Tools > Convert Colors (#972) turns every colour of the selected objects,

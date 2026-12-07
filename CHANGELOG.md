@@ -6,6 +6,7 @@ full, row-by-row status.
 
 ## Unreleased
 
+- .cdr: the CMYK pictures of a file saved without its colour profile show through Colour Management's CMYK profile, or else as CMYK fills do, instead of a plain formula that made them brighter and off in hue; with no profile chosen, such a file opens with the ISO Coated v2 profile now shipped with the app, so it shows the same on every computer (#5450).
 - .cdr: a text with a dashed outline keeps its outline in the program that opens the saved file: the characters keep the outline's pen and the object's record the dashes, as that program's own files hold them; the characters' outline was written with width 0, and the text showed no outline at all there (#5430).
 - Outline width list: each row is as wide as the list, so the highlight of the row under the pointer or picked with the keys reaches the list's right edge (#5434).
 - Drawing a half transparent object with a drop shadow takes less memory and time: its scratch layer covers only the object, not the whole view, as the shadow is drawn apart, and an object off the view whose shadow falls on it needs none (#5432).

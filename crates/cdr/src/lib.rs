@@ -45,7 +45,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 pub use container::{Container, Version};
-pub use parse::{parse_document, parse_document_with, ParseReport};
+pub use parse::{parse_document, parse_document_with, set_cmyk_settings, ParseReport};
 pub use tracedraw_cdr_format::raw::{self, RawTable};
 pub use tracedraw_cdr_format::{eot, loda, ole, riff, Error, Result};
 
