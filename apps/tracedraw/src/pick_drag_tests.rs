@@ -14399,6 +14399,37 @@ fn export_test_dir(name: &str) -> std::path::PathBuf {
     dir
 }
 
+/// #5539: Ctrl+E while the export's Save dialog or its options are open
+/// opens no second one.
+#[test]
+fn ctrl_e_again_opens_no_second_export() {
+    use crate::files::test_save;
+    use crate::ui::dialogs::Dialog;
+    let (ctx, mut app, _) = setup();
+    let dir = export_test_dir("once");
+    test_save::asked();
+    test_save::answer(Some(dir.join("once.png")));
+    let ctrl_e = |ctx: &egui::Context, app: &mut App| {
+        frame(
+            ctx,
+            app,
+            vec![key(egui::Key::E, Modifiers::COMMAND)],
+            Modifiers::COMMAND,
+        )
+    };
+    ctrl_e(&ctx, &mut app);
+    assert!(crate::files::native_dialog_open());
+    ctrl_e(&ctx, &mut app);
+    crate::files::test_save::finish(&mut app);
+    assert_eq!(test_save::asked().len(), 1, "one Save dialog");
+    assert!(matches!(app.dialog, Dialog::Export(_)));
+    // The options open: Ctrl+E asks for no file again.
+    app.export();
+    crate::files::test_save::finish(&mut app);
+    assert!(test_save::asked().is_empty());
+    assert!(matches!(app.dialog, Dialog::Export(_)));
+}
+
 /// File > Export (Ctrl+E) asks for the file first, every format offered
 /// with the last one first, then shows the options of the format the
 /// name chose, titled with the file; choosing another format there
@@ -14430,7 +14461,8 @@ fn export_asks_for_the_file_then_shows_the_options_of_its_format() {
     assert!(filters
         .iter()
         .any(|(_, e)| e.contains(&"jpg".to_string()) && e.contains(&"jpeg".to_string())));
-    assert_eq!(asked[0].file_name(), Some("Graphic1.svg"));
+    let named = format!("{}.svg", app.document_name());
+    assert_eq!(asked[0].file_name(), Some(named.as_str()));
     assert_eq!(asked[0].title(), Some("Export"), "#3994");
     // Then the options of PNG, the format the name chose, for that file.
     let Dialog::Export(st) = &app.dialog else {
@@ -34444,4 +34476,65 @@ fn a_number_of_colours_typed_is_kept() {
         frame(&ctx, &mut app, vec![wheel.clone()], Modifiers::NONE);
     }
     assert_eq!(trace_state(&app).settings.colors, 5, "the wheel scrolls past it");
+}
+
+
+/// #5165 again: a wide line of a live fill object's area jumps (one
+/// move) over the middle of the area, leaving only a strip at its side
+/// closed: the fill takes that strip. Only the middle of the old area
+/// was looked at, all under the line now, so the fill kept its old
+/// shape and no longer followed the lines.
+#[test]
+fn a_live_fill_object_follows_a_wide_line_that_jumps_over_its_middle() {
+    let (ctx, mut app, _) = setup();
+    app.select(Vec::new());
+    let line = |a: (f64, f64), b: (f64, f64)| {
+        let mut p = tracedraw_core::BezPath::new();
+        p.move_to(a);
+        p.line_to(b);
+        ShapeKind::Path {
+            path: p,
+            closed: false,
+        }
+    };
+    let mut ids = Vec::new();
+    for (a, b) in [
+        ((80.0, 100.0), (140.0, 100.0)),
+        ((80.0, 130.0), (140.0, 130.0)),
+        ((130.0, 95.0), (130.0, 135.0)),
+        ((100.0, 95.0), (100.0, 135.0)),
+    ] {
+        ids.push(app.new_shape(line(a, b)).expect("line"));
+    }
+    // The left wall is 12 wide: the area runs from 106 to 130.
+    app.select(vec![ids[3]]);
+    app.apply_outline_width(12.0);
+    app.select(Vec::new());
+    app.settings.live_fills_as_objects = true;
+    app.set_tool(Tool::AreaFill);
+    app.area_fill_live = true;
+    app.area_fill_outline_edges = true;
+    app.area_fill_mode = 1;
+    click_page(&ctx, &mut app, Point::new(118.0, 115.0));
+    let [fill] = app.selection[..] else {
+        panic!("the fill selected: {:?}", app.selection);
+    };
+    let bounds = |app: &App| {
+        let s = app.doc().find_shape(fill).expect("fill");
+        assert!(s.live_area.is_some());
+        tracedraw_core::geometry::Shape::bounding_box(&s.page_path())
+    };
+    assert!((bounds(&app).x0 - 106.0).abs() < 0.1, "{:?}", bounds(&app));
+    // The wide line jumps 18 to the right: it covers 112 to 124, the
+    // middle of the area; left of it the area is open, right of it a
+    // strip to 130 is still closed.
+    app.run(tracedraw_core::Command::TransformShapes {
+        shapes: vec![ids[3]],
+        transform: Affine::translate((18.0, 0.0)),
+    });
+    let b = bounds(&app);
+    assert!((b.x0 - 124.0).abs() < 0.1 && (b.x1 - 130.0).abs() < 0.1, "{b:?}");
+    // One undo brings back the line and the whole fill.
+    app.undo();
+    assert!((bounds(&app).x0 - 106.0).abs() < 0.1, "{:?}", bounds(&app));
 }

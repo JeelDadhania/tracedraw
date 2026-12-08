@@ -511,6 +511,23 @@ fn shape_fill_rule(shape: &Shape, text_outline: bool) -> FillRule {
     }
 }
 
+/// A text outline kept by [`text_stroke_outline`]: the page path it was
+/// made from and the merged outline.
+type MergedOutline = (BezPath, Option<std::sync::Arc<BezPath>>);
+
+/// The merged text outlines kept, by the hash of their page paths.
+#[derive(Default)]
+struct Merged {
+    map: std::collections::HashMap<u64, std::sync::Arc<MergedOutline>>,
+    order: std::collections::VecDeque<u64>,
+    points: usize,
+}
+
+fn merged_kept() -> &'static std::sync::Mutex<Merged> {
+    static KEPT: std::sync::OnceLock<std::sync::Mutex<Merged>> = std::sync::OnceLock::new();
+    KEPT.get_or_init(Default::default)
+}
+
 /// The outline a text's stroke runs along: its letters' contours merged
 /// as they are filled (nonzero), so contours that overlap (the joins of
 /// script fonts) get no outline inside the letters (#4379). `None` for
@@ -524,17 +541,9 @@ fn text_stroke_outline(kind: &ShapeKind, page_path: &BezPath) -> Option<std::syn
         return None;
     }
     use std::hash::{Hash, Hasher};
-    type Kept = (BezPath, Option<std::sync::Arc<BezPath>>);
-    #[derive(Default)]
-    struct Merged {
-        map: std::collections::HashMap<u64, std::sync::Arc<Kept>>,
-        order: std::collections::VecDeque<u64>,
-        points: usize,
-    }
     /// Path elements kept, sources and merged outlines together.
     const MERGED_POINTS: usize = 1_000_000;
-    static KEPT: std::sync::OnceLock<std::sync::Mutex<Merged>> = std::sync::OnceLock::new();
-    let kept = KEPT.get_or_init(Default::default);
+    let kept = merged_kept();
     let mut h = std::collections::hash_map::DefaultHasher::new();
     for el in page_path.elements() {
         std::mem::discriminant(el).hash(&mut h);
@@ -1013,6 +1022,43 @@ pub fn render_page_on_one_thread_cancellable(
         return None;
     }
     render_page_whole(doc, page, opts, Some(cancel))
+}
+
+/// The parts `parts` of one view of `page` (each a sub-view: its size
+/// and its origin moved), drawn one after another on the calling thread
+/// with the page's layers resolved and its object boxes worked out once
+/// for all of them (#5460): an object that cannot reach a part is passed
+/// over from the list, as in the bands of one render, and so is a plain
+/// polygon with a flat shadow when neither it nor its shadow can reach
+/// the part. The canvas draws the edge a pan uncovered this way (#5458),
+/// a strip or two of the window, where an object beside it, or one whose
+/// shadow falls beside it, was drawn in full for each. Each part is the
+/// same, pixel for pixel, as [`render_page_on_one_thread`] of its view.
+/// `None` when one of them cannot be drawn.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn render_page_parts(
+    doc: &Document,
+    page: PageId,
+    parts: &[RenderOptions],
+) -> Option<Vec<Pixmap>> {
+    if parts
+        .iter()
+        .any(|o| (o.width.max(1) as u64) * (o.height.max(1) as u64) > MAX_PIXELS)
+    {
+        return None;
+    }
+    let layers = doc.layers_drawn_for_page(page).ok()?;
+    let boxes = page_bounds_in(&layers, &doc.symbols);
+    parts
+        .iter()
+        .map(|o| {
+            let _surface = render_memory::reserve(render_memory::surface_bytes(
+                o.width.max(1),
+                o.height.max(1),
+            )?)?;
+            render_page_whole_layers(doc, page, o, None, Some(&boxes), Some(&layers[..]))
+        })
+        .collect()
 }
 
 /// Rows `y0..y1` of the image `opts` describes, the same as those rows of
@@ -1870,8 +1916,12 @@ fn render_page_whole_layers(
             if keep_at == Some((li, i)) {
                 keep_now(&r, &mut keep_at);
             }
-            if let Some(Some(b)) = top.map(|t| t[i]) {
-                if b.x1 < visible.x0 || b.x0 > visible.x1 || b.y1 < visible.y0 || b.y0 > visible.y1 {
+            if let Some(reach) = top.and_then(|t| t.get(i)) {
+                if let Some(b) = reach {
+                    if b.x1 < visible.x0 || b.x0 > visible.x1 || b.y1 < visible.y0 || b.y0 > visible.y1 {
+                        continue;
+                    }
+                } else if r.flat_polygon_misses_band(shape) {
                     continue;
                 }
             }
@@ -2036,6 +2086,30 @@ fn visible_page_rect(opts: &RenderOptions) -> Rect {
 /// mitres, arrowheads and calligraphic nibs all stay within this (the
 /// nodes of a variable width are counted on their own).
 const OUTLINE_REACH: f64 = 12.0;
+
+/// Reach in millimetres of a plain unscaled outline. Custom outlines
+/// are measured by their existing rendering paths instead.
+fn plain_vector_outline_reach(stroke: Option<&Stroke>) -> Option<f64> {
+    use tracedraw_core::style::{Arrowhead, OutlinePosition};
+    let Some(stroke) = stroke else { return Some(0.0) };
+    if stroke.fill.is_some()
+        || stroke.painterly.is_some()
+        || stroke.fill_along
+        || stroke.align_dashes
+        || !stroke.dash.is_empty()
+        || !stroke.widths.is_empty()
+        || stroke.stretch != 1.0
+        || stroke.scale_with_object
+        || stroke.position != OutlinePosition::Center
+        || stroke.start_arrow != Arrowhead::None
+        || stroke.end_arrow != Arrowhead::None
+        || stroke.start_head.offset_mm() < 0.0
+        || stroke.end_head.offset_mm() < 0.0
+    {
+        return None;
+    }
+    Some(stroke.width.abs() * stroke.miter_ratio().max(2.0))
+}
 
 /// Paths drawn on this thread, for tests.
 #[cfg(test)]
@@ -2240,6 +2314,58 @@ impl Renderer<'_> {
             .iter()
             .all(|v| v.is_finite())
             .then_some(r)
+    }
+
+    /// Test a cached plain polygon with a flat shadow against the band target.
+    /// Both the caster and the cast must miss it. The shadow's pixel halo
+    /// depends on the view, so it cannot be stored in the page's bounds cache.
+    fn flat_polygon_misses_band(&self, shape: &Shape) -> bool {
+        let Some(shadow) = shape.shadow.as_ref() else {
+            return false;
+        };
+        if self.flags.wireframe
+            || !self.zoom.is_finite()
+            || self.zoom <= 0.0
+            || !matches!(shape.kind, ShapeKind::Polygon { complex: None, .. })
+            || !matches!(shape.fill, Fill::Solid(_) | Fill::None)
+            || !shape.effects.is_empty()
+            || !shape.extra_fills.is_empty()
+            || !shape.extra_strokes.is_empty()
+            || shape.raster_fx.is_some()
+            || shape.scale_grid.is_some()
+            || shadow.perspective.is_some()
+            || !shadow.opacity.is_finite()
+            || !shadow.blur.is_finite()
+            || !shadow.offset.x.is_finite()
+            || !shadow.offset.y.is_finite()
+        {
+            return false;
+        }
+        let Some(&base) = self.bounds.and_then(|boxes| boxes.get(&shape.id)) else {
+            return false;
+        };
+        let Some(outline) = plain_vector_outline_reach(shape.stroke.as_ref()) else {
+            return false;
+        };
+        let stroke_pad = shape.stroke.as_ref().map_or(0.0, |stroke| {
+            (outline * self.zoom).max(stroke.miter_ratio().max(2.0))
+        });
+        let pad = stroke_pad + 2.0;
+        let body = self.screen.transform_rect_bbox(base).inflate(pad, pad);
+        let (w, h) = (self.pixmap.width(), self.pixmap.height());
+        if !body.is_finite()
+            || (body.x1 >= 0.0 && body.x0 <= f64::from(w)
+                && body.y1 >= 0.0 && body.y0 <= f64::from(h))
+        {
+            return false;
+        }
+
+        // The drop shadow uses the same outline reach and pixel allocation.
+        // On a flat shadow the silhouette transform only uses the offset.
+        shadow.opacity <= 0.0
+            || Self::reach_of(shape, Affine::IDENTITY, base).is_some_and(|extent| {
+                shadow_pixels_over(shadow, base, extent, self.screen, self.zoom, w, h).is_none()
+            })
     }
 
     /// Where a plain object (no group or clip frame) inside `parent` can
@@ -2898,7 +3024,7 @@ impl Renderer<'_> {
             let opacity = shape.opacity.clamp(0.0, 1.0) as f32;
             let shadow = shape.shadow.as_ref().is_some_and(|sh| sh.opacity > 0.0);
             if !self.flags.wireframe && opacity > 0.0 && opacity < 1.0 && !shadow {
-                self.draw_in_opacity_layer(shape, parent, opacity);
+                self.draw_in_opacity_layer(shape, parent, opacity, None);
                 return;
             }
         }
@@ -2977,7 +3103,7 @@ impl Renderer<'_> {
         // and outline do not double up where they overlap.
         // The layer covers only what the object can reach (#1335).
         if opacity < 1.0 {
-            self.draw_in_opacity_layer(shape, parent, opacity);
+            self.draw_in_opacity_layer(shape, parent, opacity, Some(&page_path));
             return;
         }
 
@@ -3333,20 +3459,46 @@ impl Renderer<'_> {
     /// layer and laid down with its opacity, so its fill and outline do
     /// not double up where they overlap. The layer covers only what the
     /// object can reach (#1335).
-    fn draw_in_opacity_layer(&mut self, shape: &Shape, parent: Affine, opacity: f32) {
+    fn draw_in_opacity_layer(
+        &mut self,
+        shape: &Shape,
+        parent: Affine,
+        opacity: f32,
+        page_path: Option<&BezPath>,
+    ) {
+        // The shadow (if any) is already on the real backdrop. Only the
+        // remaining ink can affect this layer, so the layer is sized from
+        // the object without its shadow (#5432).
+        let mut unshadowed = shape.clone();
+        unshadowed.shadow = None;
+        let area = page_path
+            .filter(|_| shape.shadow.is_some())
+            .and_then(|path| {
+                let pad = self.plain_vector_ink_pad(shape)?;
+                let (right, bottom) = self.anchored_ink_end(path, pad)?;
+                Some((0, 0, right.ceil() as u32, bottom.ceil() as u32))
+            })
+            .unwrap_or_else(|| self.layer_area(&unshadowed, parent));
+        self.draw_opacity_pixels(shape, parent, opacity, area);
+    }
+
+    fn draw_opacity_pixels(
+        &mut self,
+        shape: &Shape,
+        parent: Affine,
+        opacity: f32,
+        (x, y, w, h): (u32, u32, u32, u32),
+    ) {
         let mut opaque = shape.clone();
         opaque.opacity = 1.0;
         // The shadow is drawn once, above; left on the clone it came a
         // second time (#4766).
         opaque.shadow = None;
-        // The layer holds the copy without its shadow, so it is sized
-        // from that copy: with the shadow it took the whole target, and
-        // an object whose body is off the target needs none (#5432).
-        let (x, y, w, h) = self.layer_area(&opaque, parent);
         if w == 0 || h == 0 {
             return;
         }
         if let Some(mut layer) = Pixmap::new(w, h) {
+            note_scratch(w, h);
             let mut sub = self.sub(&mut layer);
             sub.screen = Affine::translate((-(x as f64), -(y as f64))) * self.screen;
             sub.origin = (self.origin.0 + x as i32, self.origin.1 + y as i32);
@@ -4094,6 +4246,96 @@ impl Renderer<'_> {
         }
     }
 
+    /// Device-pixel allowance for a simple vector's outline and antialiasing.
+    /// More complex paint stays on the original layer.
+    fn plain_vector_ink_pad(&self, shape: &Shape) -> Option<f64> {
+        let (w, h) = (self.pixmap.width(), self.pixmap.height());
+        // Do not switch tiny-skia's internal tiling path by resizing.
+        const MAX_UNTILED_SIDE: u32 = 8191;
+        if w > MAX_UNTILED_SIDE
+            || h > MAX_UNTILED_SIDE
+            || self.preview.is_some()
+            || self.flags.wireframe
+            || !self.zoom.is_finite()
+            || self.zoom <= 0.0
+            || !matches!(
+                shape.kind,
+                ShapeKind::Rect { .. }
+                    | ShapeKind::Ellipse { arc: None, .. }
+                    | ShapeKind::Polygon { complex: None, .. }
+            )
+            || !matches!(shape.fill, Fill::Solid(_) | Fill::None)
+            || !shape.effects.is_empty()
+            || !shape.extra_fills.is_empty()
+            || !shape.extra_strokes.is_empty()
+            || shape.raster_fx.is_some()
+            || shape.scale_grid.is_some()
+            || shape.overprint_fill
+            || shape.overprint_outline
+        {
+            return None;
+        }
+        // Two pixels for antialiasing, including pixel-wide hairlines.
+        Some(2.0 + plain_vector_outline_reach(shape.stroke.as_ref())? * self.zoom)
+    }
+
+    /// Right and bottom of the visible ink, while preserving device origin.
+    /// (0, 0) means there are no visible pixels to put on a layer.
+    fn anchored_ink_end(&self, page_path: &BezPath, pad: f64) -> Option<(f64, f64)> {
+        let ink = self
+            .screen
+            .transform_rect_bbox(page_path.control_box())
+            .inflate(pad, pad);
+        if !ink.is_finite() {
+            return None;
+        }
+        let (w, h) = (
+            f64::from(self.pixmap.width()),
+            f64::from(self.pixmap.height()),
+        );
+        if ink.x0 < w && ink.y0 < h && ink.x1 > 0.0 && ink.y1 > 0.0 {
+            Some((ink.x1.min(w), ink.y1.min(h)))
+        } else {
+            Some((0.0, 0.0))
+        }
+    }
+
+    /// A simple vector and its flat shadow have bounded paint. Keep the
+    /// original layer origin and trim only its right and bottom edges so
+    /// rasterization and grain still use exactly the same coordinates.
+    fn shadowed_effect_area(
+        &self,
+        shape: &Shape,
+        parent: Affine,
+        grow: f64,
+    ) -> Option<(u32, u32, u32, u32)> {
+        let shadow = shape.shadow.as_ref()?;
+        if shadow.perspective.is_some() {
+            return None;
+        }
+        let pad = self.plain_vector_ink_pad(shape)?;
+        let page_path = (parent * shape.transform) * shape.local_path();
+        let (w, h) = (self.pixmap.width(), self.pixmap.height());
+        let (mut right, mut bottom) = self.anchored_ink_end(&page_path, pad)?;
+        if shadow.opacity > 0.0 {
+            // Keep the entire shadow buffer used on the original target.
+            // Clipping this buffer differently could change its blur.
+            let b = page_path.bounding_box();
+            let extent = Self::reach(shape, parent, self.bounds)?.union(b);
+            if let Some((x, y, sw, sh)) =
+                shadow_pixels_over(shadow, b, extent, self.screen, self.zoom, w, h)
+            {
+                right = right.max(f64::from(x) + f64::from(sw));
+                bottom = bottom.max(f64::from(y) + f64::from(sh));
+            }
+        }
+        if right == 0.0 || bottom == 0.0 {
+            return Some((0, 0, 0, 0));
+        }
+        let end = |v: f64, max: u32| (v.ceil() + grow).min(f64::from(max)) as u32;
+        Some((0, 0, end(right, w), end(bottom, h)))
+    }
+
     /// `shape` drawn inside `parent` on a layer of its own, blurred by
     /// `radius` mm (three box passes), and merged over the target
     /// (#1141).
@@ -4116,7 +4358,26 @@ impl Renderer<'_> {
         // (#3442). Past that the blur of nothing is nothing, and at the
         // target's edge the layer ends there too, so each pass repeats
         // the same edge pixels as before.
-        let (x, y, w, h) = self.layer_area_grown(shape, parent, f64::from(3 * px + 1));
+        let grow = f64::from(3 * px + 1);
+        let area = if px > 0 && matches!(&blur, Some(Blur::Pins(..))) {
+            // The pin field is interpolated over the original layer grid.
+            None
+        } else {
+            self.shadowed_effect_area(shape, parent, grow)
+        }
+        .unwrap_or_else(|| self.layer_area_grown(shape, parent, grow));
+        self.draw_blurred_in(shape, parent, blur, grain, px, area);
+    }
+
+    fn draw_blurred_in(
+        &mut self,
+        shape: &Shape,
+        parent: Affine,
+        blur: Option<Blur>,
+        grain: Option<Grain>,
+        px: i32,
+        (x, y, w, h): (u32, u32, u32, u32),
+    ) {
         if w == 0 || h == 0 {
             return;
         }
@@ -7559,6 +7820,19 @@ fn procedural_cached(
 /// so the memory goes back).
 pub fn clear_procedural_cache() {
     PROCEDURAL.lock().unwrap_or_else(|e| e.into_inner()).clear();
+}
+
+/// Forget every picture and outline kept between frames, here and in the
+/// core: decoded pictures, procedural fills, text strips, drag pixels,
+/// merged outlines (when the last drawing closes, so the memory goes
+/// back, #5513).
+pub fn clear_kept_memory() {
+    clear_procedural_cache();
+    image_cache::clear();
+    text_strips::clear();
+    drag_dest::clear();
+    *merged_kept().lock().unwrap_or_else(|e| e.into_inner()) = Merged::default();
+    tracedraw_core::forget_kept();
 }
 
 fn procedural_cache_put(key: String, pm: std::sync::Arc<Pixmap>) {
@@ -11305,7 +11579,9 @@ mod tests {
         };
         blue(53, 48);
         blue(53, 52);
-        blue(58, 50);
+        // The line stops under the head (#5502), so a pixel this far in
+        // is the head's own.
+        blue(56, 50);
         // Beside the line, before the head, there is nothing.
         assert_eq!(px(&pm, 40, 47), (255, 255, 255));
         // Beyond the tip, nothing either.
@@ -11512,6 +11788,244 @@ mod tests {
     /// A Gaussian blur by pins: sharp at a pin of no radius, soft at a
     /// pin of a wide one, in between half way; grain changes the pixels
     /// of the object only, and another seed changes the grain.
+    #[test]
+    fn flat_shadow_effect_layer_keeps_the_full_layer_pixels() {
+        use tracedraw_core::geometry::Vec2;
+        use tracedraw_core::live::{BlurPin, MergeMode};
+
+        let (w, h) = (128, 80);
+        let screen = Affine::new([1.25, 0.0, 0.0, -1.25, 0.375, 60.625]);
+        let backdrop = SkColor::from_rgba8(198, 158, 132, 255);
+        let make_target = || {
+            let mut pm = Pixmap::new(w, h).unwrap();
+            pm.fill(backdrop);
+            pm
+        };
+        let draw = |shape: &Shape, blur: Option<Blur>, radius_px, full: bool| {
+            let mut pm = make_target();
+            let ((), scratch) = measure_scratch(|| {
+                let mut renderer = Renderer {
+                    pixmap: &mut pm,
+                    screen,
+                    zoom: 1.25,
+                    flags: Flags::default(),
+                    symbols: &[],
+                    preview: None,
+                    bounds: None,
+                    origin: (17, 91),
+                    cancel: None,
+                };
+                let parent = Affine::IDENTITY;
+                let grain = Some(Grain {
+                    amount: 0.39,
+                    size: 0.137,
+                    mono: false,
+                    seed: 89,
+                });
+                if full {
+                    renderer.draw_blurred_in(shape, parent, blur, grain, radius_px, (0, 0, w, h));
+                } else {
+                    renderer.draw_blurred(shape, parent, blur, grain);
+                }
+            });
+            (pm, scratch)
+        };
+
+        let cases = [
+            (
+                "inside",
+                Rect::new(18.33, 24.0, 26.87, 31.11),
+                Vec2::new(4.3, -2.5),
+            ),
+            (
+                "polygon",
+                Rect::new(18.23, 23.3, 26.51, 30.79),
+                Vec2::new(-4.1, 3.5),
+            ),
+            (
+                "shadow only",
+                Rect::new(-13.7, 25.1, -6.9, 32.7),
+                Vec2::new(11.4, -2.5),
+            ),
+            (
+                "right edge",
+                Rect::new(96.3, 12.2, 111.9, 18.4),
+                Vec2::new(-3.6, -2.5),
+            ),
+            (
+                "bottom edge",
+                Rect::new(18.2, -19.1, 25.3, -12.8),
+                Vec2::new(4.3, 2.5),
+            ),
+            (
+                "outside",
+                Rect::new(714.0, 732.0, 735.0, 749.0),
+                Vec2::new(5.4, -3.5),
+            ),
+        ];
+        for (label, box_mm, offset) in cases {
+            let kind = if label == "polygon" {
+                ShapeKind::Polygon {
+                    rect: box_mm,
+                    points: 5,
+                    sharpness: 0.0,
+                    complex: None,
+                    twist: 0.0,
+                    bend: 0.0,
+                }
+            } else {
+                ShapeKind::Rect {
+                    rect: box_mm,
+                    radius: 1.37,
+                    corners: None,
+                }
+            };
+            let mut shape = Shape::new(ShapeId(1), kind);
+            shape.fill = Fill::Solid(Color::rgb8(64, 142, 97));
+            shape.stroke = Some(Stroke::new(Color::BLACK, 0.09));
+            shape.opacity = 0.72;
+            shape.shadow = Some(tracedraw_core::Shadow {
+                offset,
+                blur: 2.2,
+                ..Default::default()
+            });
+
+            for merge in [MergeMode::Normal, MergeMode::Multiply] {
+                shape.shadow.as_mut().unwrap().merge = merge;
+                for (radius, px) in [(None, 0), (Some(0.16), 0), (Some(2.4), 3)] {
+                    let (full, full_scratch) = draw(&shape, radius.map(Blur::Even), px, true);
+                    let (cropped, scratch) = draw(&shape, radius.map(Blur::Even), px, false);
+                    assert_eq!(full_scratch, (w * h) as usize);
+                    assert!(
+                        full.data() == cropped.data(),
+                        "different pixels in {label} ({merge:?}, {radius:?})"
+                    );
+                    if label == "outside" {
+                        assert_eq!(scratch, 0);
+                    } else {
+                        assert!(scratch > 0 && scratch < full_scratch, "{label}: {scratch}");
+                        assert!(
+                            cropped.data() != make_target().data(),
+                            "{label} has no visible pixels"
+                        );
+                    }
+                }
+            }
+            if label == "inside" {
+                let pins = || {
+                    Some(Blur::Pins(
+                        vec![BlurPin {
+                            at: Point::new(16.0, 31.0),
+                            radius: 2.4,
+                        }],
+                        Affine::IDENTITY,
+                    ))
+                };
+                let (full_pins, full_scratch) = draw(&shape, pins(), 3, true);
+                let (pins, scratch) = draw(&shape, pins(), 3, false);
+                assert_eq!(scratch, full_scratch);
+                assert_eq!(pins.data(), full_pins.data());
+            }
+        }
+    }
+
+    #[test]
+    fn shadowed_opacity_layer_can_trim_without_changing_pixels() {
+        use tracedraw_core::geometry::Vec2;
+
+        let (w, h) = (96, 72);
+        let backdrop = SkColor::from_rgba8(202, 148, 130, 255);
+        let draw = |shape: &Shape, full: bool| {
+            let mut pm = Pixmap::new(w, h).unwrap();
+            pm.fill(backdrop);
+            let ((), scratch) = measure_scratch(|| {
+                let mut renderer = Renderer {
+                    pixmap: &mut pm,
+                    screen: Affine::new([1.25, 0.0, 0.0, -1.25, 0.375, 61.625]),
+                    zoom: 1.25,
+                    flags: Flags {
+                        simulate_overprints: true,
+                        ..Flags::default()
+                    },
+                    symbols: &[],
+                    preview: None,
+                    bounds: None,
+                    origin: (16, 71),
+                    cancel: None,
+                };
+                let parent = Affine::IDENTITY;
+                if full {
+                    let path = (parent * shape.transform) * shape.local_path();
+                    renderer.draw_object_shadow(
+                        shape.shadow.as_ref().unwrap(),
+                        shape,
+                        parent,
+                        &path,
+                    );
+                    renderer.draw_opacity_pixels(shape, parent, shape.opacity as f32, (0, 0, w, h));
+                } else {
+                    renderer.draw_shape(shape, parent);
+                }
+            });
+            assert!(pm.pixels().iter().any(|p| p.red() != 202));
+            (pm, scratch)
+        };
+
+        for (label, bounds, offset, stroke_width) in [
+            (
+                "fractional edges",
+                Rect::new(15.33, 26.47, 25.12, 32.91),
+                Vec2::new(27.4, -7.3),
+                0.09,
+            ),
+            (
+                "only shadow visible",
+                Rect::new(-13.41, 25.1, -6.91, 32.7),
+                Vec2::new(16.4, -2.5),
+                0.09,
+            ),
+            (
+                "right edge",
+                Rect::new(71.4, 17.4, 80.8, 21.6),
+                Vec2::new(-4.3, -2.5),
+                2.2,
+            ),
+        ] {
+            let mut shape = rect(1, bounds, Color::rgb8(66, 143, 97));
+            shape.opacity = 0.58;
+            shape.stroke = Some(Stroke::new(Color::BLACK, stroke_width));
+            shape.shadow = Some(tracedraw_core::Shadow {
+                offset,
+                blur: 2.3,
+                ..Default::default()
+            });
+
+            let (old, full_scratch) = draw(&shape, true);
+            let (new, scratch) = draw(&shape, false);
+            assert!(new.data() == old.data(), "pixel difference at {label}");
+            assert_eq!(full_scratch, (w * h) as usize);
+            if label == "only shadow visible" {
+                assert_eq!(scratch, 0);
+            } else {
+                assert!(scratch > 0 && scratch < full_scratch, "{label}: {scratch}");
+            }
+
+            if label == "fractional edges" {
+                shape.overprint_fill = true;
+                let (old, _) = draw(&shape, true);
+                let (new, scratch) = draw(&shape, false);
+                assert!(
+                    new.data() == old.data(),
+                    "overprint must keep the original backdrop"
+                );
+                // The layer is sized from the object without its shadow
+                // (#5432), so even with the overprint it is not the whole
+                // target; the backdrop it starts from is still copied in.
+                assert!(scratch > 0 && scratch <= full_scratch, "{scratch}");
+            }
+        }
+    }
+
     #[test]
     fn blur_pins_vary_the_blur_and_grain_marks_the_object() {
         use tracedraw_core::geometry::Point;
@@ -15769,6 +16283,135 @@ mod band_tests {
         assert!(asked < 100, "{asked} of 400 objects asked about");
         let whole = render_page_whole_in(&doc, page, &opts, None, None).expect("drawn");
         assert_eq!(band.data(), whole.data(), "the same picture as without the list");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn bands_skip_only_flat_shadow_polygons_that_cannot_paint() {
+        let polygon = |id, x, y, offset_y, complex| {
+            let mut shape = Shape::new(
+                ShapeId(id),
+                ShapeKind::Polygon {
+                    rect: Rect::new(x, y, x + 12.0, y + 12.0),
+                    points: 5,
+                    sharpness: 0.0,
+                    complex,
+                    twist: 0.0,
+                    bend: 0.0,
+                },
+            );
+            shape.fill = Fill::Solid(Color::rgb8(30, 100, 170));
+            shape.stroke = Some(Stroke::new(Color::BLACK, 0.7));
+            shape.shadow = Some(tracedraw_core::Shadow {
+                offset: tracedraw_core::Vec2::new(0.0, offset_y),
+                opacity: 0.8,
+                blur: 1.0,
+                merge: tracedraw_core::live::MergeMode::Normal,
+                ..Default::default()
+            });
+            shape
+        };
+        let mut doc = Document::new("band", tracedraw_core::geometry::Size::new(120.0, 150.0));
+        let page = doc.pages[0].id;
+        doc.pages[0].layers[0].shapes = vec![
+            polygon(1, 18.0, 80.0, -40.0, None), // Caster only.
+            polygon(2, 65.0, 115.0, -35.0, None), // Cast only.
+            polygon(3, 18.0, 115.0, 12.0, None), // Neither.
+            polygon(4, 65.0, 115.0, 12.0, Some(2)), // Complex fallback.
+        ];
+        let boxes = page_bounds_cache(&doc, page);
+        let opts = RenderOptions {
+            width: 120,
+            height: 30,
+            view: ViewTransform {
+                zoom: 1.2,
+                origin_x: 0.0,
+                origin_y: 100.0,
+                stretch_y: 5.0 / 6.0,
+            },
+            paper: false,
+            ..RenderOptions::default()
+        };
+        PATHS_DRAWN.with(|n| n.set(0));
+        let legacy = render_page_whole_in(&doc, page, &opts, None, None).expect("drawn");
+        let legacy_paths = PATHS_DRAWN.with(|n| n.replace(0));
+        let band = render_page_whole_in(&doc, page, &opts, None, Some(&boxes)).expect("drawn");
+        assert_eq!(PATHS_DRAWN.with(|n| n.get()) + 1, legacy_paths);
+        assert_eq!(band.data(), legacy.data(), "the same pixels after skipping");
+        assert!(band.pixel(29, 14).is_some_and(|p| p.alpha() > 0), "caster");
+        assert!(band.pixel(85, 14).is_some_and(|p| p.alpha() > 0), "cast");
+    }
+
+    /// #5460: the parts of a view drawn together share the page's boxes,
+    /// so a polygon whose shadow and body both miss a part is passed over
+    /// there, while one seen only by its body, or only by its shadow, is
+    /// drawn; every part is the same as that view drawn alone.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn parts_skip_shadowed_polygons_that_cannot_reach_them() {
+        let polygon = |id, x, y, offset_y| {
+            let mut shape = Shape::new(
+                ShapeId(id),
+                ShapeKind::Polygon {
+                    rect: Rect::new(x, y, x + 12.0, y + 12.0),
+                    points: 5,
+                    sharpness: 0.0,
+                    complex: None,
+                    twist: 0.0,
+                    bend: 0.0,
+                },
+            );
+            shape.fill = Fill::Solid(Color::rgb8(30, 100, 170));
+            shape.stroke = Some(Stroke::new(Color::BLACK, 0.7));
+            shape.shadow = Some(tracedraw_core::Shadow {
+                offset: tracedraw_core::Vec2::new(0.0, offset_y),
+                opacity: 0.8,
+                blur: 0.0,
+                merge: tracedraw_core::live::MergeMode::Normal,
+                ..Default::default()
+            });
+            shape
+        };
+        let mut doc = Document::new("parts", tracedraw_core::geometry::Size::new(120.0, 150.0));
+        let page = doc.pages[0].id;
+        doc.pages[0].layers[0].shapes = vec![
+            polygon(1, 18.0, 80.0, -40.0),  // Seen by its body only.
+            polygon(2, 65.0, 115.0, -35.0), // Seen by its shadow only.
+            polygon(3, 18.0, 115.0, 12.0),  // Neither.
+        ];
+        let view = ViewTransform {
+            zoom: 1.2,
+            origin_x: 0.0,
+            origin_y: 180.0,
+            stretch_y: 1.0,
+        };
+        // A strip across the window, and a column beside it.
+        let part = |x0: u32, y0: u32, w: u32, h: u32| RenderOptions {
+            width: w,
+            height: h,
+            view: ViewTransform {
+                origin_x: view.origin_x - f64::from(x0),
+                origin_y: view.origin_y - f64::from(y0),
+                ..view
+            },
+            paper: false,
+            ..RenderOptions::default()
+        };
+        let parts = [part(0, 72, 144, 30), part(130, 0, 14, 72)];
+        PATHS_DRAWN.with(|n| n.set(0));
+        let alone: Vec<Pixmap> = parts
+            .iter()
+            .map(|o| render_page_on_one_thread(&doc, page, o).expect("drawn"))
+            .collect();
+        let alone_paths = PATHS_DRAWN.with(|n| n.replace(0));
+        let drawn = render_page_parts(&doc, page, &parts).expect("drawn");
+        assert!(PATHS_DRAWN.with(|n| n.get()) < alone_paths, "passed over");
+        assert_eq!(drawn.len(), 2);
+        for (a, b) in drawn.iter().zip(&alone) {
+            assert_eq!(a.data(), b.data(), "the same pixels as drawn alone");
+        }
+        assert!(drawn[0].pixel(29, 2).is_some_and(|p| p.alpha() > 0), "body");
+        assert!(drawn[0].pixel(85, 2).is_some_and(|p| p.alpha() > 0), "shadow");
     }
 
     /// Instances of a plain symbol off the band are skipped from the list

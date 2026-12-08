@@ -2179,6 +2179,9 @@ pub struct App {
     pub import_cell_jobs: std::collections::VecDeque<crate::import_place::CellJob>,
     /// The Rasterize of the cell being placed (#5063).
     pub import_rasterize: Option<crate::bitmap_modes::ConvertOptions>,
+    /// The page of a PDF the contact sheet read that the next placed
+    /// import brings, instead of reading the file (#5511).
+    pub import_pdf_page: Option<(std::sync::Arc<tracedraw_io::pdf_import::ImportedPdf>, usize)>,
     /// Weld, Trim or Intersect waiting for a click on the target, with
     /// what it leaves of the source and the target (#562).
     pub pending_shaping: Option<(crate::ops::Shaping, bool, bool)>,
@@ -4121,6 +4124,7 @@ impl App {
             import_cells: Default::default(),
             import_cell_jobs: Default::default(),
             import_rasterize: None,
+            import_pdf_page: None,
             autofit_preview: None,
             last_export: None,
             last_bg_remove: None,
@@ -6480,9 +6484,10 @@ impl App {
     /// else the document title (an Untitled name for a new drawing).
     /// The name an export of the drawing starts with (its extension
     /// added): the drawing's file, else the file it was read from (a
-    /// `.cdr`, a PDF), else its title, else Graphic1 (#3254, #3208). A
-    /// drawing opened from a `.cdr` has no file of its own until it is
-    /// saved as `.tdraw`, so its exports were offered as Graphic1.
+    /// `.cdr`, a PDF), else its name as its tab shows it (#3254, #3208;
+    /// #5519: a new drawing's own name in the interface's language, where
+    /// a fixed English "Graphic1" was offered). A drawing opened from a
+    /// `.cdr` has no file of its own until it is saved as `.tdraw`.
     pub fn export_stem(&self) -> String {
         let stem_of = |p: &std::path::Path| {
             crate::files::plain_path(p)
@@ -6494,11 +6499,7 @@ impl App {
             .as_deref()
             .and_then(stem_of)
             .or_else(|| self.opened_from.as_deref().and_then(stem_of))
-            .or_else(|| {
-                let t = self.doc().title.trim();
-                (!t.is_empty() && !is_untitled_name(t)).then(|| t.to_string())
-            })
-            .unwrap_or_else(|| "Graphic1".into())
+            .unwrap_or_else(|| self.document_name().trim().to_string())
     }
 
     pub fn document_name(&self) -> String {
@@ -6529,12 +6530,6 @@ impl App {
             return;
         }
         self.close_active_document();
-        // The last drawing gone: the kept fill pictures and picture
-        // layers go with it.
-        if !self.has_document() {
-            tracedraw_render::clear_procedural_cache();
-            self.pixel_kept.clear();
-        }
     }
 
     /// Tools > AI Generate: the AI Generate docker in front.
@@ -9729,6 +9724,21 @@ impl App {
                 return;
             }
         }
+        // Characters selected in a table cell take the colour, not the
+        // cell (#5484).
+        if self.palette_goes_to_cells() {
+            let used = match &fill {
+                Fill::Solid(c) => Some(*c),
+                _ => None,
+            };
+            if self.cell_chars_apply_fill(fill.clone()) {
+                if let (Some(c), true) = (used, remember) {
+                    self.add_ink_for(c);
+                    self.remember_color(c);
+                }
+                return;
+            }
+        }
         // With the Table tool, a colour fills the selected cells; so it
         // does for cells chosen with the Pick or the Shape tool (#2707).
         if self.palette_goes_to_cells() && self.table_set_cell_fill(Some(fill.clone())) {
@@ -9917,6 +9927,14 @@ impl App {
                     self.add_ink_for(c);
                     self.remember_color(c);
                 }
+            }
+            return;
+        }
+        // Characters selected in a table cell take it (#5484).
+        if self.palette_goes_to_cells() && self.cell_chars_apply_outline_color(color) {
+            if let Some(c) = color {
+                self.add_ink_for(c);
+                self.remember_color(c);
             }
             return;
         }
@@ -12232,6 +12250,13 @@ impl App {
         use crate::ui::dialogs::{
             choose_export_file, export_with_file_dialog, Dialog, EXPORT_FILE_FIRST,
         };
+        // One export at a time: Ctrl+E again while its file dialog or its
+        // options are open opened another, and another (#5539).
+        if matches!(self.dialog, Dialog::Export(_))
+            || (EXPORT_FILE_FIRST && crate::files::native_dialog_open())
+        {
+            return;
+        }
         let mut st = self
             .last_export
             .clone()
@@ -14067,23 +14092,6 @@ impl App {
 
 /// Give a copied shape (and any children) fresh ids.
 /// Re-number a shape tree with fresh engine ids (for other modules).
-/// Whether `title` is a name a new drawing gets by itself ("Untitled",
-/// or the numbered name of `doc.untitled_n` in the interface language),
-/// not one the drawing was given.
-fn is_untitled_name(title: &str) -> bool {
-    if title == "Untitled" {
-        return true;
-    }
-    let pattern = crate::i18n::trf("doc.untitled_n", &[("n", "\u{0}")]);
-    let Some((before, after)) = pattern.split_once('\u{0}') else {
-        return false;
-    };
-    title
-        .strip_prefix(before)
-        .and_then(|rest| rest.strip_suffix(after))
-        .is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
-}
-
 pub fn reid_pub(s: Shape, id: ShapeId, engine: &mut Engine) -> Shape {
     reid(s, id, engine)
 }
@@ -15026,7 +15034,8 @@ mod tests {
 
     /// The name an export starts with: the drawing's file, else the
     /// `.cdr` it was opened from (it has no file of its own until saved),
-    /// else its title, else Graphic1 (#3254, #3208).
+    /// else its name as the tab shows it, in the interface's language
+    /// (#3254, #3208, #5519).
     #[test]
     fn exports_are_named_after_the_drawing_or_the_file_it_came_from() {
         let mut app = App::headless();
@@ -15035,10 +15044,13 @@ mod tests {
         app.run(Command::SetTitle {
             title: String::new(),
         });
-        assert_eq!(app.export_stem(), "Graphic1");
-        let auto = App::untitled_name();
-        app.run(Command::SetTitle { title: auto });
-        assert_eq!(app.export_stem(), "Graphic1", "a new drawing's own name");
+        assert_eq!(app.export_stem(), App::untitled_name());
+        let third = crate::i18n::trf("doc.untitled_n", &[("n", "3")]);
+        app.run(Command::SetTitle {
+            title: third.clone(),
+        });
+        assert_eq!(app.export_stem(), third, "a new drawing's own name");
+        assert!(!app.export_stem().contains("Graphic"));
         app.run(Command::SetTitle {
             title: "Poster".into(),
         });
@@ -15055,6 +15067,9 @@ mod tests {
         if let crate::ui::dialogs::Dialog::Export(st) = &app.dialog {
             assert!(!st.selection_only, "nothing selected");
         }
+        // Its Save dialog answered (cancelled): one export at a time
+        // (#5539).
+        crate::files::test_save::finish(&mut app);
         app.dialog = crate::ui::dialogs::Dialog::None;
         let id = app
             .new_shape(ShapeKind::Rect {
