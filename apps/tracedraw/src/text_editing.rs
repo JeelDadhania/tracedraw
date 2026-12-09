@@ -607,6 +607,19 @@ impl App {
                 self.alt_composed = Some(ch);
             }
         }
+        // Ctrl+V (Shift+Insert, the Paste key) that comes as a key press
+        // and not as a paste event, as on some Linux desktops (#5526):
+        // the text is read from the system clipboard, else the
+        // characters copied here. It was lost while the page pasted.
+        let key_paste = !altgr_held
+            && !events.iter().any(|e| matches!(e, Event::Paste(_)))
+            && events.iter().any(|e| {
+                matches!(e, Event::Key { key, pressed: true, modifiers, .. }
+                    if crate::interaction::is_paste_key(*key, *modifiers))
+            });
+        if key_paste {
+            self.text_paste(None);
+        }
         for ev in &events {
             // An input method composing text owns the keys until it
             // commits (Enter, Backspace and the arrows edit the
@@ -1459,11 +1472,17 @@ impl App {
     }
 
     /// The span the property bar shows while editing: the one of the
-    /// character before the caret (the first span at the start).
+    /// character before the caret (the first span at the start), which
+    /// is the one the next letter typed takes; with characters selected,
+    /// the one of the first of them (#5606).
     pub fn text_span_at_caret(&self) -> Option<TextSpan> {
         let te = self.text_edit.as_ref()?;
         let spans = self.edit_spans()?;
-        let at = te.caret.saturating_sub(1);
+        let at = if te.has_selection() {
+            te.selection().0
+        } else {
+            te.caret.saturating_sub(1)
+        };
         let mut seen = 0usize;
         spans
             .iter()
@@ -1577,7 +1596,60 @@ impl App {
     }
 }
 
+/// A warp that bends the letters of a text out of their lines: an
+/// envelope, a perspective or a distortion (#3010).
+fn bends_letters(e: &tracedraw_core::live::Effect) -> bool {
+    use tracedraw_core::live::Effect;
+    matches!(
+        e,
+        Effect::Envelope { .. }
+            | Effect::Perspective { .. }
+            | Effect::Distort(_)
+            | Effect::MeshEnvelope { .. }
+    )
+}
+
 impl App {
+    /// With Options > Text "Show warped text straight while editing" on
+    /// (#3010): the drawing to show while a text drawn through an
+    /// envelope, a perspective or a distortion (its own, or one of a
+    /// group holding it) is edited, those warps left out so the text
+    /// stands straight on its lines where the caret and the letters
+    /// clicked are. Nothing else changes and nothing is saved: the warps
+    /// come back as editing ends. None with the option off, no text
+    /// edited, or a text not warped.
+    pub fn straight_text_doc(&self) -> Option<std::rc::Rc<tracedraw_core::Document>> {
+        if !self.settings.text_edit_unwarped {
+            return None;
+        }
+        let id = self.text_edit.as_ref()?.shape;
+        let doc = self.doc();
+        let mut warped: Vec<ShapeId> = doc.ancestors(id);
+        warped.push(id);
+        warped.retain(|g| {
+            doc.find_shape(*g)
+                .is_some_and(|s| s.effects.iter().any(bends_letters))
+        });
+        if warped.is_empty() {
+            return None;
+        }
+        let rev = self.engine.revision();
+        if let Some((r, t, d)) = self.straight_text_doc.borrow().as_ref() {
+            if *r == rev && *t == id {
+                return Some(d.clone());
+            }
+        }
+        let mut doc = doc.clone();
+        for g in warped {
+            if let Some(s) = doc.find_shape_mut(g) {
+                s.effects.retain(|e| !bends_letters(e));
+            }
+        }
+        let doc = std::rc::Rc::new(doc);
+        *self.straight_text_doc.borrow_mut() = Some((rev, id, doc.clone()));
+        Some(doc)
+    }
+
     /// The underlines of the misspelled words of the text being typed,
     /// with Options > Text > Spelling > Underline misspelled words on
     /// (#4539): for each word, one line per line of text it sits on, a
@@ -1883,6 +1955,63 @@ mod tests {
         assert_eq!(app.text_size_pt, 288.0);
     }
 
+    /// #5606: with characters selected, the bar shows the font of the
+    /// first of them, whichever way they were selected, not the font of
+    /// the character before the selection; a size set then changes the
+    /// size alone and leaves the fonts as they are.
+    #[test]
+    fn the_bar_shows_the_font_of_the_selected_characters() {
+        let mut app = App::headless();
+        let id = app
+            .new_shape(ShapeKind::Text {
+                spans: vec![
+                    TextSpan::new("ab", "Latha", 24.0),
+                    TextSpan::new("cd", "Arial", 24.0),
+                ],
+                origin: Point::new(10.0, 100.0),
+                frame: None,
+                align: Default::default(),
+                para: Default::default(),
+                on_path: None,
+            })
+            .expect("text");
+        app.begin_text_edit(id);
+        // Selected from the end back to the middle: the caret at "c".
+        app.text_set_caret_at(4, false);
+        app.text_set_caret_at(2, true);
+        assert_eq!(app.text_selected(), "cd");
+        assert_eq!(app.text_font, "Arial");
+        assert_eq!(app.text_span_at_caret().map(|s| s.font_family), Some("Arial".into()));
+        // And forward: the caret after "d".
+        app.text_set_caret_at(2, false);
+        app.text_set_caret_at(4, true);
+        assert_eq!(app.text_font, "Arial");
+        // The whole text, either way: its first character's font.
+        app.text_set_caret_at(4, false);
+        app.text_set_caret_at(0, true);
+        assert_eq!(app.text_font, "Latha");
+        app.text_set_caret_at(0, false);
+        app.text_set_caret_at(4, true);
+        assert_eq!(app.text_font, "Latha");
+        // A new size for "cd" selected backwards keeps its font.
+        app.text_set_caret_at(4, false);
+        app.text_set_caret_at(2, true);
+        app.text_size_pt = 30.0;
+        app.apply_text_style();
+        let spans = app.edit_spans().unwrap_or_default();
+        let got: Vec<(String, String, f64)> = spans
+            .iter()
+            .map(|s| (s.text.clone(), s.font_family.clone(), s.size_pt))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("ab".to_string(), "Latha".to_string(), 24.0),
+                ("cd".to_string(), "Arial".to_string(), 30.0)
+            ]
+        );
+    }
+
     /// A font chosen on the bar with the caret alone in a text goes to
     /// what is typed next there, not to the whole text: "S. " typed in
     /// another font before a word (#4822). Moving the caret away drops it.
@@ -2045,6 +2174,61 @@ mod tests {
             panic!("text");
         };
         assert_eq!(spans_text(spans), "CDE");
+    }
+
+    /// #3010: with Options > Text "Show warped text straight while
+    /// editing" on, a text edited inside a group given a perspective
+    /// shows with the group's warp left out, the drawing itself keeping
+    /// it; off, or once editing ends, the drawing shows as it is.
+    #[test]
+    fn a_warped_text_shows_straight_while_edited_with_the_option() {
+        use tracedraw_core::Command;
+        let mut app = App::headless();
+        let a = app
+            .new_shape(ShapeKind::Text {
+                spans: vec![TextSpan::new("AB", "Sans", 36.0)],
+                origin: Point::new(0.0, 100.0),
+                frame: None,
+                align: Default::default(),
+                para: Default::default(),
+                on_path: None,
+            })
+            .expect("text");
+        let r = app
+            .new_shape(ShapeKind::Rect {
+                rect: tracedraw_core::geometry::Rect::new(0.0, 0.0, 20.0, 20.0),
+                radius: 0.0,
+                corners: None,
+            })
+            .expect("rect");
+        app.select(vec![a, r]);
+        app.group_selection();
+        let g = app.selection[0];
+        let bb = app.doc().find_shape(g).expect("group").bounds();
+        let corners = [
+            Point::new(bb.x0, bb.y1 + 30.0),
+            Point::new(bb.x0 + 20.0, bb.y0),
+            Point::new(bb.x1 - 20.0, bb.y0),
+            Point::new(bb.x1, bb.y1 + 30.0),
+        ];
+        app.run(Command::SetEffects {
+            shape: g,
+            effects: vec![tracedraw_core::live::Effect::Perspective { corners }],
+        });
+        app.begin_text_edit(a);
+        assert!(app.straight_text_doc().is_none(), "off at first");
+        app.settings.text_edit_unwarped = true;
+        let shown = app.straight_text_doc().expect("straight");
+        assert!(shown.find_shape(g).expect("group").effects.is_empty());
+        assert_eq!(app.doc().find_shape(g).expect("group").effects.len(), 1);
+        app.text_insert("C");
+        let again = app.straight_text_doc().expect("straight");
+        let ShapeKind::Text { spans, .. } = &again.find_shape(a).expect("a").kind else {
+            panic!("text");
+        };
+        assert_eq!(spans_text(spans), "ABC");
+        app.finish_text();
+        assert!(app.straight_text_doc().is_none());
     }
 
     /// A text in a group given an envelope: a Text tool click on one of
@@ -3262,6 +3446,21 @@ mod tests {
         app.text_move(CaretMove::LineStart, false);
         send(&mut app, vec![egui::Event::Paste("bcde".into())]);
         assert_eq!(app.edit_text(), "bcdeabcdef");
+        // #5526: Ctrl+V as a key press with no paste event pastes too,
+        // once (the characters copied here, as no system clipboard
+        // answers in a test).
+        app.text_move(CaretMove::LineStart, false);
+        send(
+            &mut app,
+            vec![egui::Event::Key {
+                key: egui::Key::V,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::COMMAND,
+            }],
+        );
+        assert_eq!(app.edit_text(), "bcdebcdeabcdef");
         assert_eq!(
             char_fills(&app).get(1).cloned(),
             Some(('c', Some(Fill::Solid(Color::rgb8(255, 0, 0)))))

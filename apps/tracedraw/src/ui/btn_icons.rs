@@ -486,7 +486,10 @@ fn exact(key: &str) -> Option<Src> {
         "font_list.filter_clear" | "font_manager.clear_filters" => Src::B(B::Clear),
         "font_manager.favorites" | "font_manager.add_favorite" => Src::B(B::Star),
         "font_manager.remove_favorite" => Src::B(B::StarOff),
-        "font_manager.add_font" | "missing_fonts.add_font" | "font_manager.install" => {
+        "font_manager.add_font"
+        | "missing_fonts.add_font"
+        | "font_manager.install"
+        | "font_gallery.open" => {
             Src::Glyph(Glyph::FontManager)
         }
         "font_manager.uninstall" => Src::B(B::Uninstall),
@@ -527,7 +530,12 @@ fn exact(key: &str) -> Option<Src> {
         "pixel.light.add" | "pixel.light.remove" | "pixel.light.clear" | "pixel.light.fill" => {
             Src::B(B::Light)
         }
-        "pixel.opt.tip" => Src::Tool(Tool::BrushStrokes),
+        "pixel.opt.tip" | "pixel.opt.brushes" => Src::Tool(Tool::BrushStrokes),
+        "pixel.opt.pen" => Src::Tool(Tool::OutlinePen),
+        "pixel.opt.symmetry" => Src::Pic(Pic::MirrorH),
+        "pixel.preset.delete" => Src::Action(Action::Delete),
+        "pixel.preset.save" => Src::Action(Action::Save),
+        "pixel.sym.recenter" => Src::B(B::Target),
         "pixel.opt.surface" => Src::Fill(4),
         "pixel.warp.start" => Src::B(B::Play),
         "dialog.lab_auto_adjust" | "dialog.auto_balance_tone" => Src::B(B::Wand),
@@ -570,6 +578,9 @@ fn exact(key: &str) -> Option<Src> {
         "tracker.export_text" => Src::Action(Action::Export),
         // Cutting.
         "tracecut.test_cut" => Src::B(B::Flask),
+        "tracecut.send_to_cutter" => Src::B(B::Play),
+        "font_gallery.download" => Src::B(B::Download),
+        "font_gallery.retry" => Src::B(B::Refresh),
         "tracecut.laser_frame" => Src::B(B::Border),
         "tracecut.laser_test" => Src::B(B::Cells),
         "tracecut.laser_dxf" => Src::Action(Action::Export),

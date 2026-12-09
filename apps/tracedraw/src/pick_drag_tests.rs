@@ -14399,6 +14399,37 @@ fn export_test_dir(name: &str) -> std::path::PathBuf {
     dir
 }
 
+/// #5539: Ctrl+E while the export's Save dialog or its options are open
+/// opens no second one.
+#[test]
+fn ctrl_e_again_opens_no_second_export() {
+    use crate::files::test_save;
+    use crate::ui::dialogs::Dialog;
+    let (ctx, mut app, _) = setup();
+    let dir = export_test_dir("once");
+    test_save::asked();
+    test_save::answer(Some(dir.join("once.png")));
+    let ctrl_e = |ctx: &egui::Context, app: &mut App| {
+        frame(
+            ctx,
+            app,
+            vec![key(egui::Key::E, Modifiers::COMMAND)],
+            Modifiers::COMMAND,
+        )
+    };
+    ctrl_e(&ctx, &mut app);
+    assert!(crate::files::native_dialog_open());
+    ctrl_e(&ctx, &mut app);
+    crate::files::test_save::finish(&mut app);
+    assert_eq!(test_save::asked().len(), 1, "one Save dialog");
+    assert!(matches!(app.dialog, Dialog::Export(_)));
+    // The options open: Ctrl+E asks for no file again.
+    app.export();
+    crate::files::test_save::finish(&mut app);
+    assert!(test_save::asked().is_empty());
+    assert!(matches!(app.dialog, Dialog::Export(_)));
+}
+
 /// File > Export (Ctrl+E) asks for the file first, every format offered
 /// with the last one first, then shows the options of the format the
 /// name chose, titled with the file; choosing another format there
@@ -14430,7 +14461,8 @@ fn export_asks_for_the_file_then_shows_the_options_of_its_format() {
     assert!(filters
         .iter()
         .any(|(_, e)| e.contains(&"jpg".to_string()) && e.contains(&"jpeg".to_string())));
-    assert_eq!(asked[0].file_name(), Some("Graphic1.svg"));
+    let named = format!("{}.svg", app.document_name());
+    assert_eq!(asked[0].file_name(), Some(named.as_str()));
     assert_eq!(asked[0].title(), Some("Export"), "#3994");
     // Then the options of PNG, the format the name chose, for that file.
     let Dialog::Export(st) = &app.dialog else {
@@ -16015,6 +16047,44 @@ fn notch() -> Event {
         delta: egui::vec2(0.0, 1.0),
         phase: egui::TouchPhase::Move,
         modifiers: Modifiers::NONE,
+    }
+}
+
+/// #5474: with "Wheel notches zoom, smooth scrolling pans" a touchpad's
+/// fine steps move the drawing and leave the zoom; a notch still zooms.
+/// Off (the start) the fine steps zoom as before.
+#[test]
+fn smooth_scrolling_pans_while_notches_zoom() {
+    for on in [false, true] {
+        let (ctx, mut app, _) = setup();
+        app.settings.smooth_scroll_pans = on;
+        app.settings.smooth_zoom = false;
+        let at = Pos2::new(700.0, 500.0);
+        let mut t = 10.0;
+        let mut step = |app: &mut App, events: Vec<Event>| {
+            t += 1.0 / 60.0;
+            wheel_frame(&ctx, app, t, events);
+        };
+        step(&mut app, vec![Event::PointerMoved(at)]);
+        step(&mut app, vec![Event::PointerMoved(at)]);
+        let z0 = app.view.zoom;
+        let o0 = app.view.origin;
+        let fine = Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, 4.0),
+            phase: egui::TouchPhase::Move,
+            modifiers: Modifiers::NONE,
+        };
+        step(&mut app, vec![fine]);
+        if on {
+            assert_eq!(app.view.zoom, z0, "fine steps pan");
+            assert_ne!(app.view.origin, o0, "the drawing moved");
+        } else {
+            assert_ne!(app.view.zoom, z0, "fine steps zoom, as before");
+        }
+        let z1 = app.view.zoom;
+        step(&mut app, vec![notch()]);
+        assert_ne!(app.view.zoom, z1, "a notch zooms");
     }
 }
 
@@ -19562,7 +19632,9 @@ fn a_right_click_on_any_toolbar_keeps_the_bar_menu_open() {
             "a floating title",
             egui::pos2(zoom.rect.left() + 30.0, 400.0 + 6.0),
         ),
-        ("a floating button", zoom.items[0].center()),
+        // Its first item is the zoom box, a text box, which keeps the
+        // menu of its text (#5611).
+        ("a floating button", zoom.items[1].center()),
     ] {
         let shown = right_click_menu(&ctx, &mut app, at, false);
         assert!(shown.iter().all(|s| *s), "{what}: {shown:?}");
@@ -34444,4 +34516,117 @@ fn a_number_of_colours_typed_is_kept() {
         frame(&ctx, &mut app, vec![wheel.clone()], Modifiers::NONE);
     }
     assert_eq!(trace_state(&app).settings.colors, 5, "the wheel scrolls past it");
+}
+
+
+/// #5165 again: a wide line of a live fill object's area jumps (one
+/// move) over the middle of the area, leaving only a strip at its side
+/// closed: the fill takes that strip. Only the middle of the old area
+/// was looked at, all under the line now, so the fill kept its old
+/// shape and no longer followed the lines.
+#[test]
+fn a_live_fill_object_follows_a_wide_line_that_jumps_over_its_middle() {
+    let (ctx, mut app, _) = setup();
+    app.select(Vec::new());
+    let line = |a: (f64, f64), b: (f64, f64)| {
+        let mut p = tracedraw_core::BezPath::new();
+        p.move_to(a);
+        p.line_to(b);
+        ShapeKind::Path {
+            path: p,
+            closed: false,
+        }
+    };
+    let mut ids = Vec::new();
+    for (a, b) in [
+        ((80.0, 100.0), (140.0, 100.0)),
+        ((80.0, 130.0), (140.0, 130.0)),
+        ((130.0, 95.0), (130.0, 135.0)),
+        ((100.0, 95.0), (100.0, 135.0)),
+    ] {
+        ids.push(app.new_shape(line(a, b)).expect("line"));
+    }
+    // The left wall is 12 wide: the area runs from 106 to 130.
+    app.select(vec![ids[3]]);
+    app.apply_outline_width(12.0);
+    app.select(Vec::new());
+    app.settings.live_fills_as_objects = true;
+    app.set_tool(Tool::AreaFill);
+    app.area_fill_live = true;
+    app.area_fill_outline_edges = true;
+    app.area_fill_mode = 1;
+    click_page(&ctx, &mut app, Point::new(118.0, 115.0));
+    let [fill] = app.selection[..] else {
+        panic!("the fill selected: {:?}", app.selection);
+    };
+    let bounds = |app: &App| {
+        let s = app.doc().find_shape(fill).expect("fill");
+        assert!(s.live_area.is_some());
+        tracedraw_core::geometry::Shape::bounding_box(&s.page_path())
+    };
+    assert!((bounds(&app).x0 - 106.0).abs() < 0.1, "{:?}", bounds(&app));
+    // The wide line jumps 18 to the right: it covers 112 to 124, the
+    // middle of the area; left of it the area is open, right of it a
+    // strip to 130 is still closed.
+    app.run(tracedraw_core::Command::TransformShapes {
+        shapes: vec![ids[3]],
+        transform: Affine::translate((18.0, 0.0)),
+    });
+    let b = bounds(&app);
+    assert!((b.x0 - 124.0).abs() < 0.1 && (b.x1 - 130.0).abs() < 0.1, "{b:?}");
+    // One undo brings back the line and the whole fill.
+    app.undo();
+    assert!((bounds(&app).x0 - 106.0).abs() < 0.1, "{:?}", bounds(&app));
+}
+
+/// Ctrl+click on a month of an inserted calendar chooses that month's
+/// table inside the calendar group, and the table options reach it
+/// without ungrouping the calendar (#5559).
+#[test]
+fn ctrl_click_chooses_a_month_table_inside_a_calendar() {
+    crate::i18n::set_language("en");
+    let (ctx, mut app, first) = setup();
+    app.select(vec![first]);
+    app.delete_selection();
+    let c = crate::ui::calendar::Calendar {
+        year: 2027,
+        month: 3,
+        ..Default::default()
+    };
+    let cal = app.insert_calendar(&c).expect("calendar");
+    let g = app.doc().find_shape(cal).expect("group").clone();
+    let tracedraw_core::ShapeKind::Group { children } = &g.kind else {
+        panic!("a group");
+    };
+    let (month, rect) = children
+        .iter()
+        .find_map(|s| match &s.kind {
+            tracedraw_core::ShapeKind::Table(t) => Some((s.id, t.rect)),
+            _ => None,
+        })
+        .expect("a month");
+    app.select(Vec::new());
+    frame(&ctx, &mut app, Vec::new(), Modifiers::NONE);
+    // A cell in the middle of the month, away from its lines.
+    let inside = Point::new(rect.x0 + rect.width() * 0.37, rect.y0 + rect.height() * 0.55);
+    let at = app.view.to_screen(inside);
+    click_at(&ctx, &mut app, at, Modifiers::NONE);
+    assert_eq!(app.selection, vec![cal], "a plain click takes the calendar");
+    click_at(&ctx, &mut app, at, Modifiers::CTRL);
+    assert_eq!(app.selection, vec![month], "Ctrl+click takes the month");
+    let (rows, cols) = app.selected_table_counts().expect("table options");
+    let (_, tf, _) = app.table_target().expect("a table target");
+    // Its transform is the one on the page, with the calendar's moves.
+    assert!(rect.contains(tf.inverse() * inside));
+    // A table option changes that month only, still in the calendar.
+    app.table_set_counts(rows + 1, cols);
+    assert_eq!(app.doc().top_level_of(month), Some(cal));
+    match &app.doc().find_shape(month).expect("month").kind {
+        tracedraw_core::ShapeKind::Table(t) => assert_eq!(t.rows(), rows + 1),
+        _ => panic!("a table"),
+    }
+    // The Table tool reaches a cell of a month inside the calendar too.
+    app.select(Vec::new());
+    assert!(app.pick_table_cell(inside, crate::table_tool::CellPick::One));
+    assert_eq!(app.table_edit.as_ref().map(|e| e.shape), Some(month));
 }

@@ -380,8 +380,58 @@ keeps its scale on the page and its top left corner.
 ## Undo
 
 Ctrl+Z, Ctrl+Shift+Z and Ctrl+Y undo and redo inside the editing; the
-history keeps at least 3 and at most 100 steps within 600 MB. After
-Finish, the whole edit is one step of the drawing's undo.
+history keeps at least 3 and at most 200 steps within 600 MB (160 MB on
+a phone, a tablet or in the browser). Only the step nearest the picture
+is kept whole; each older step keeps just the 64 by 64 pixel squares
+that differ from the step after it, so a brush stroke on a big photo
+with several layers costs the squares it touched (`pixel_history.rs`).
+Adding or deleting a layer keeps that step whole. After Finish, the
+whole edit is one step of the drawing's undo.
+
+## History, Navigator, Channels, Color and Info panels
+
+`pixel_panels.rs`. The image panels open as two groups the first time:
+Navigator, Color, Info, Hints and the tool panels above, Layers, Channels
+and History below. Panels left as they first were take this arrangement
+once; panels arranged by the user get the five new panels as tabs
+(`settings.pixel_panels_added`).
+
+- History: "Opened" (or "…" once older steps went) and each change by
+  name (the command's, the effect's or the tool's), the one the picture
+  is at highlighted, the undone ones dimmed; a click goes back or
+  forward to that row. The memory the steps take shows under the list.
+  Snapshots: New Snapshot keeps the picture as it is now; a click on a
+  snapshot puts it back (one undo step); its radio button makes the
+  Restore brush paint it back instead of the picture as opened.
+- Navigator: the whole picture small with the part in the window framed
+  in red; a click or drag moves the view, the slider zooms (1 % to
+  6400 %), Fit in Window beside it.
+- Channels: All channels, Red, Green, Blue, Alpha. A click on a channel
+  shows it alone in grey; Protect keeps it as it was through every
+  brush, fill and effect; Channel to Selection and Copy Channel to Layer.
+- Color: the paint colour and the second colour (a click picks which
+  one the panel changes), Swap Colors, Default Colors (black and white),
+  a picker, HEX and R, G, B fields, the 16 colours used last.
+- Info: the pointer's pixel, the colour under it (HEX, RGB and alpha,
+  HSB, CMYK), the picture's size and the selection's size and place.
+
+The toolbox ends with the paint colour over the second colour: a click
+on one opens the Color panel for it, the arrow at the top right swaps
+them, the small black and white squares put back the defaults. The
+Eyedropper with Alt picks the second colour. The gradient that does not
+fade to see-through ends in the second colour.
+
+## Rulers, guides and grids
+
+View menu: Rulers, Grid, Pixel Grid, Guidelines, Snap To > Guidelines,
+the grid's spacing (2 to 2000 px, 50 at first) and Clear Guides. The
+rulers along the top and the left are marked in picture pixels, with the
+pointer's place; a drag from a ruler puts a guide, a guide dragged on the
+picture moves (the tools wait meanwhile), dropped back on a ruler it
+goes. With Snap To > Guidelines the tools' points within 6 screen points
+of a guide land on it. The pixel grid shows once a pixel is 8 screen
+points or more. These settings and the colours are kept in the
+preferences (`settings.pixel_view`).
 
 ## Light effects
 
@@ -516,6 +566,67 @@ down**, **Copy from** (this layer, this layer and below, all layers) and
 each stroke starts again at the source). **New layer for cloning** adds
 a clear layer and copies from all layers onto it, keeping the picture
 beneath as it is.
+
+## Brushes: tips, pen, symmetry and saved brushes
+
+The brush tools' property bar has, after the Tip menu:
+
+- **Brushes**: brushes that come with the program (Soft round, Hard round,
+  Ink pen, Pencil, Chalk, Charcoal, Watercolor, Airbrush), the brushes
+  saved by name (each with a Delete button) and a name box with
+  **Save brush**, which keeps the tip, size, hardness, opacity, flow,
+  spacing, scatter, angle, roundness, pen settings and stabilizer in the
+  settings. Picking a brush keeps the colour.
+- **Tip kind**: Round (as before); Chalk (the paper's grain shows
+  through, filled more the harder the pen presses; the grain is fixed to
+  the picture, so a second pass fills the same hollows); Charcoal
+  (coarse, streaked along the stroke, ragged edge); Watercolor
+  (see-through paint that takes in 30 % of the colour under it, darker
+  at the rim); Airbrush (a soft falloff that ignores the hardness and
+  keeps spraying every 30 ms while the pointer rests with the button
+  down).
+- **Pen**: pen pressure (from a graphics tablet; see `pen-pressure.md`)
+  can change the size, the opacity and the flow, each from 5 % at the
+  lightest touch to 100 %; the mouse paints at 100 %. The pressure is
+  spread between the dabs of a move. **Stabilizer** (0 to 100 screen
+  points): the brush hangs on a string that long behind the pointer and
+  moves only when the string is pulled tight; a red line shows the
+  string while painting, and on release the brush is drawn the rest of
+  the way to the pointer.
+- **Symmetry**: Off, Mirror left and right, Mirror top and bottom,
+  Mirror both ways, Radial (Copies 2 to 32 round the centre) and
+  Kaleidoscope (each radial copy mirrored too). The centre is set as a
+  share of the picture's width and height (middle by default). Each dab
+  is repeated at the mirrored places with the tip's angle mirrored or
+  turned; dabs share the stroke's coverage, so copies that overlap never
+  pass the opacity. Dashed blue lines show the mirror lines or spokes.
+  Smudge paints without symmetry.
+
+Big dabs (24 000 pixels or more) are worked out in bands of rows on the
+computer's cores; the result is the same pixel for pixel as on one core
+(one core in the browser).
+
+## Colour Range
+
+Selection > Color Range opens a box starting with the brush colour: a
+click on the picture picks the colour seen there (Shift+click adds a
+colour, Alt+click takes away the picked colour nearest the one
+clicked). **Range** (0 to 200) is how far round the colours the
+selection reaches: full up to half of it, fading to nothing at it (0:
+only those exact colours). See-through pixels are left out. New, Add or
+Subtract joins it to the selection there was. The selection shows as
+it will be while the box is open; OK keeps it as one undo step, Cancel
+or Esc puts the selection before back.
+
+## Lens correction
+
+Image > Lens Correction opens Effects > Camera > Lens Correction in the
+Effects panel. Besides Distortion, Fringe (red and cyan), Corner light
+and Scale it has Blue fringe (blue and yellow), Vertical and Horizontal
+(leaning lines: the top or bottom, the left or right side taken from a
+narrower or wider part of the photo), Angle (-45 to 45 degrees, to
+straighten) and Edge (repeat the edge pixels, or leave the corners
+clear). With every setting at its default the picture stays as it is.
 
 ## Checks
 

@@ -85,7 +85,12 @@ pub fn show(app: &mut App, ui: &mut Ui, tab: DockerTab) {
         | DockerTab::PixelEffects
         | DockerTab::PixelImage
         | DockerTab::PixelHistogram
-        | DockerTab::PixelHints => crate::ui::pixel_mode::docker_body(app, ui, tab),
+        | DockerTab::PixelHints
+        | DockerTab::PixelNavigator
+        | DockerTab::PixelHistory
+        | DockerTab::PixelChannels
+        | DockerTab::PixelColor
+        | DockerTab::PixelInfo => crate::ui::pixel_mode::docker_body(app, ui, tab),
         _ => {}
     }
 }
@@ -1487,13 +1492,25 @@ fn scripts(app: &mut App, ui: &mut Ui) {
         .show(ui, |ui| script_editor(app, ui));
     ui.separator();
     ui.strong(tr("docker.output"));
+    // One read-only text box, so a drag or Ctrl+A selects every line and
+    // Ctrl+C copies them all; it takes the docker's free height, so a
+    // taller docker shows more of a long output (#5599).
+    let out_height = (ui.available_height() - 48.0).max(140.0);
     egui::ScrollArea::vertical()
         .id_salt("script_out")
-        .max_height(140.0)
+        .max_height(out_height)
+        .stick_to_bottom(true)
         .show(ui, |ui| {
-            for line in &app.scripts_output {
-                ui.label(egui::RichText::new(line).monospace().size(11.0));
-            }
+            let text = script_output_text(&app.scripts_output);
+            ui.add(
+                egui::TextEdit::multiline(&mut text.as_str())
+                    .id_salt("script_out_text")
+                    .font(egui::FontId::monospace(11.0))
+                    .desired_width(f32::INFINITY)
+                    .desired_rows(1)
+                    .frame(egui::Frame::NONE),
+            )
+            .on_hover_text(tr("docker.output_tip"));
         });
     dim(
         ui,
@@ -1503,6 +1520,12 @@ fn scripts(app: &mut App, ui: &mut Ui) {
             "docker.scripts_hint"
         }),
     );
+}
+
+/// The Scripts docker's output as one text, a line for each printed
+/// line (#5599).
+fn script_output_text(lines: &[String]) -> String {
+    lines.join("\n")
 }
 
 /// Continue, Step and Stop for a script in the debugger, where it is,
@@ -1639,12 +1662,7 @@ fn current_effect<F: Fn(&Effect) -> bool>(app: &App, f: F) -> Option<Effect> {
 }
 
 fn lens(app: &mut App, ui: &mut Ui) {
-    if let Some(Effect::Lens(l)) = current_effect(app, |e| matches!(e, Effect::Lens(_))) {
-        if app.lens_synced_to != app.selection.first().copied() {
-            app.lens = crate::lens::LensSettings::from_lens(&l);
-            app.lens_synced_to = app.selection.first().copied();
-        }
-    }
+    app.sync_lens_panel();
     let keys = crate::lens::LENS_KEYS;
     crate::ui::keynav::ComboBox::from_id_salt("lens_kind")
         .selected_text(tr(keys[app.lens.kind]))
@@ -1652,6 +1670,9 @@ fn lens(app: &mut App, ui: &mut Ui) {
             for (i, k) in keys.iter().enumerate() {
                 if ui.selectable_label(app.lens.kind == i, tr(k)).clicked() {
                     app.lens.kind = i;
+                    // Transparency starts with the object's own colour
+                    // (#5654).
+                    app.lens_takes_fill();
                     // Tinted grayscale starts black: plain grays (#2800).
                     if i == 9 && app.lens.color == tracedraw_core::Color::WHITE {
                         app.lens.color = tracedraw_core::Color::BLACK;
@@ -5512,5 +5533,17 @@ mod find_field_tests {
         for (key, _) in FIND_CODES {
             assert_ne!(tr(key), key, "{key} is in the language files");
         }
+    }
+}
+
+#[cfg(test)]
+mod script_output_tests {
+    #[test]
+    fn the_output_is_one_text_of_every_line() {
+        let lines: Vec<String> = (1..=500).map(|n| format!("line {n}")).collect();
+        let text = super::script_output_text(&lines);
+        assert_eq!(text.lines().count(), 500);
+        assert!(text.starts_with("line 1\n") && text.ends_with("line 500"));
+        assert_eq!(super::script_output_text(&[]), "");
     }
 }

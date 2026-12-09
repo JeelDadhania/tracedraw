@@ -73,6 +73,7 @@ pub mod fill_tool_bars;
 pub mod focus_bar;
 pub mod font_list;
 pub mod chart_dialog;
+pub mod font_gallery;
 pub mod font_manager;
 pub mod font_sampler;
 pub mod formula_dialog;
@@ -135,6 +136,7 @@ pub mod status;
 pub mod straighten_dialog;
 pub mod stretch_zones_dialog;
 pub mod pixel_bar;
+pub mod pixel_brush_ui;
 pub mod pixel_canvas;
 pub mod pixel_layers;
 pub mod pixel_cmds;
@@ -1267,6 +1269,11 @@ pub(crate) fn drawing_window(app: &mut App, ui: &mut Ui, full: egui::Rect) {
         // not in a touchpad's fine steps, and whether it held a pinch.
         let mut wheel_notched = false;
         let mut pinched = false;
+        // Options > Zoom/Pan > "Wheel notches zoom, smooth scrolling pans"
+        // (#5474): a touchpad's or smooth-scrolling mouse's fine steps
+        // (point units) pan while the wheel's notches zoom. Off at first.
+        let pixel_pans = app.settings.wheel_zooms && app.settings.smooth_scroll_pans;
+        let mut pixel_pan = egui::Vec2::ZERO;
         let (scroll, notches, any_notches, zoom_delta, mods) = ui.input(|i| {
             // Wheel notches this frame (the smoothed delta is spread
             // over several frames, so the zoom steps come from the
@@ -1282,6 +1289,16 @@ pub(crate) fn drawing_window(app: &mut App, ui: &mut Ui, full: egui::Rect) {
                         phase,
                         ..
                     } => {
+                        if pixel_pans
+                            && *u == egui::MouseWheelUnit::Point
+                            && !i.modifiers.ctrl
+                            && !i.modifiers.command
+                        {
+                            if *phase == egui::TouchPhase::Move {
+                                pixel_pan += *delta;
+                            }
+                            return 0.0;
+                        }
                         if *phase == egui::TouchPhase::Move {
                             let scale = match u {
                                 egui::MouseWheelUnit::Point => 1.0,
@@ -1378,7 +1395,9 @@ pub(crate) fn drawing_window(app: &mut App, ui: &mut Ui, full: egui::Rect) {
                     .ctx()
                     .data(|d| d.get_temp::<bool>(pan_id))
                     .unwrap_or(false);
-            if ctrl_pans {
+            if pixel_pan != egui::Vec2::ZERO && zoom_delta == 1.0 {
+                app.view.pan(pixel_pan);
+            } else if ctrl_pans {
                 if wheel_points != egui::Vec2::ZERO {
                     app.view.pan(if wheel_points.y != 0.0 {
                         egui::vec2(wheel_points.y, wheel_points.x)
@@ -1401,6 +1420,17 @@ pub(crate) fn drawing_window(app: &mut App, ui: &mut Ui, full: egui::Rect) {
                         scroll
                     });
                 } else if !mods.shift && (zoom_glide_notches != 0.0 || zoom_now_notches != 0.0) {
+                    // A fast wheel zooms more a notch, with the option on
+                    // (#1648).
+                    if app.settings.zoom_wheel_speed {
+                        let now = ui.input(|i| i.time);
+                        let all = zoom_glide_notches + zoom_now_notches;
+                        let k = app.zoom_glide.boosted_notches(all, now) / all;
+                        if k.is_finite() {
+                            zoom_glide_notches *= k;
+                            zoom_now_notches *= k;
+                        }
+                    }
                     // A notch zooms in one glide over a few frames instead
                     // of one jump; its frames multiply to the step a
                     // notch (#766), in the browser too (#1016). The glide

@@ -197,7 +197,7 @@ fn paste_event_modifiers(events: &[egui::Event], fallback: Modifiers) -> Modifie
 }
 
 /// The paste shortcuts: Ctrl+V (Cmd+V), Shift+Insert and the Paste key.
-fn is_paste_key(key: egui::Key, mods: Modifiers) -> bool {
+pub(crate) fn is_paste_key(key: egui::Key, mods: Modifiers) -> bool {
     key == Key::Paste || (mods.command && key == Key::V) || (mods.shift && key == Key::Insert)
 }
 
@@ -1847,9 +1847,47 @@ impl App {
 
     pub fn curve_point(&self, p: Point, ctrl: bool) -> Point {
         match self.curve.as_ref().and_then(|c| c.nodes.last()) {
-            Some((last, _)) if ctrl => constrain_from(*last, p, self.settings.constrain_angle),
+            Some((last, _)) if ctrl => {
+                let q = constrain_from(*last, p, self.settings.constrain_angle);
+                self.grid_along_line(*last, q)
+            }
             _ => p,
         }
+    }
+
+    /// Options > Snapping > "Snap to the grid along constrained lines"
+    /// (#5401): a point `q` held to an angle from `from` (Ctrl) moves
+    /// along that line to where it meets the grid line nearest it, so
+    /// lines at 0, 45, 90 degrees and every other step end on the grid.
+    /// `q` itself with the option off (the start), the grid snap off or
+    /// an angled grid.
+    pub fn grid_along_line(&self, from: Point, q: Point) -> Point {
+        if !(self.settings.grid_along_constrained && self.snap.grid && self.snap_enabled()) {
+            return q;
+        }
+        let d = q - from;
+        let len = d.hypot();
+        if len < 1e-9 {
+            return q;
+        }
+        let dir = d / len;
+        let geom = self.grid_geom();
+        // Along the axis the line runs more along: its nearest grid line.
+        let t = if dir.x.abs() >= dir.y.abs() {
+            let x = geom
+                .snap_axis_value(q.x, true, f64::INFINITY)
+                .unwrap_or_else(|| geom.nearest_edge(q.x, true));
+            (x - from.x) / dir.x
+        } else {
+            let y = geom
+                .snap_axis_value(q.y, false, f64::INFINITY)
+                .unwrap_or_else(|| geom.nearest_edge(q.y, false));
+            (y - from.y) / dir.y
+        };
+        if !t.is_finite() || t < 0.0 {
+            return q;
+        }
+        from + dir * t
     }
 
     /// The pointer is over the document palette.
@@ -1935,13 +1973,13 @@ impl App {
             return;
         }
         // A handle dragged across mirrors (with Ctrl, Ctrl+Shift about the
-        // middle): texts fitted to a path mirror as with the Mirror
-        // buttons, staying on their path and readable (#4588).
+        // middle): texts fitted to a path flip their letters and stay on
+        // their path, and mirrored back they are where they were (#4588).
         let c = t.as_coeffs();
         if t.determinant() < 0.0
             && c[1].abs() < 1e-9
             && c[2].abs() < 1e-9
-            && self.mirror_with_fitted_texts(t, c[0] < 0.0)
+            && self.mirror_with_fitted_letters(t, c[0] < 0.0)
         {
             return;
         }
@@ -3342,6 +3380,18 @@ impl App {
                 self.reset_pivot();
                 return;
             }
+            // Options > Text > Paragraph Text: a double click on the
+            // bottom handle of one paragraph text fits its frame to the
+            // text (#5477).
+            if self.settings.text_fit_frame_double_click
+                && self.selection.len() == 1
+                && self.handle_at(screen) == Some(Handle::S)
+            {
+                let id = self.selection[0];
+                if self.fit_frame_to_text(id) {
+                    return;
+                }
+            }
             // A drop shadow (away from its object, or over one it draws
             // above): the Drop Shadow tool on its object.
             if let Some(id) = self.pick_at(p).filter(|id| Some(*id) != self.hit_test(p)) {
@@ -3769,6 +3819,22 @@ impl App {
     }
 
     fn text_input(&mut self, response: &Response, p: Point, mods: Modifiers) {
+        // A drag selecting the characters of a table cell (#5484).
+        if let Some(d) = self.table_ui.drag {
+            let primary_down = response.ctx.input(|i| i.pointer.primary_down());
+            let tf = self
+                .doc()
+                .shape(d.shape)
+                .map(|(_, s)| s.transform)
+                .unwrap_or(Affine::IDENTITY);
+            if response.dragged_by(PointerButton::Primary) || response.drag_stopped_by(PointerButton::Primary) {
+                self.table_drag_to(tf.inverse() * p);
+            }
+            if response.drag_stopped_by(PointerButton::Primary) || !primary_down {
+                self.table_drag_end();
+            }
+            return;
+        }
         // A frame's flow tabs link frames with the Text tool as with the
         // Pick tool: a click on one, then a click where the text flows,
         // or a drag from it there (#1914).
@@ -3805,6 +3871,9 @@ impl App {
                 let extend = mods.shift && self.table_edit.as_ref().is_some_and(|e| e.shape == id);
                 if extend {
                     self.table_range_to(id, local);
+                } else if response.drag_started_by(PointerButton::Primary) {
+                    // A drag selects the characters of the cell (#5484).
+                    self.table_text_drag_begin(id, local);
                 } else {
                     self.table_click(id, local, false);
                 }
@@ -5520,9 +5589,16 @@ impl App {
     /// Pick `t` by its key. The Pick tool's key (Space) on the Pick tool
     /// goes back to the tool used before it, not during a drag, where
     /// Space drops a copy; true then, the key having done its work.
-    fn pick_tool_by_key(&mut self, t: Tool, pointer_busy: bool) -> bool {
+    /// With Options > Customization "A tool's key pressed again keeps the
+    /// tool" (#5478) only Space goes back: another key set for the Pick
+    /// tool, pressed on it, leaves it chosen.
+    fn pick_tool_by_key(&mut self, t: Tool, pointer_busy: bool, space: bool) -> bool {
         if t == Tool::Pick && pointer_busy {
             return false;
+        }
+        if t == Tool::Pick && self.tool == Tool::Pick && self.settings.tool_key_keeps_tool && !space
+        {
+            return true;
         }
         if t == Tool::Pick && self.tool == Tool::Pick {
             if self.previous_tool != Tool::Pick {
@@ -5681,7 +5757,10 @@ impl App {
     }
 
     /// Undo (`redo` false) or Redo while a text is being edited: the step
-    /// goes as Edit > Undo takes it, and the text is edited on, the caret
+    /// goes as Edit > Undo takes it, and the text is edited on. When the
+    /// step changed the characters, the caret goes where they changed:
+    /// after the characters that came back, or where those that went
+    /// were (#5613). A step that changed only the looks leaves the caret
     /// where it was (at the end of the text when it was at its end, or
     /// when the text got shorter than its place). A new text with no
     /// characters yet goes, which is its undo; a text the step took away
@@ -5690,11 +5769,8 @@ impl App {
         let Some(te) = self.text_edit.clone() else {
             return;
         };
-        let at_end = te.caret == te.anchor
-            && te.caret
-                == self
-                    .edit_spans()
-                    .map_or(0, |s| tracedraw_core::spans_char_count(&s));
+        let before: Vec<char> = self.edit_text().chars().collect();
+        let at_end = te.caret == te.anchor && te.caret == before.len();
         self.finish_text();
         if self.doc().find_shape(te.shape).is_none() {
             return;
@@ -5704,15 +5780,38 @@ impl App {
         } else {
             self.undo();
         }
-        let len = match self.doc().find_shape(te.shape).map(|s| &s.kind) {
-            Some(tracedraw_core::document::ShapeKind::Text { spans, .. }) => {
-                tracedraw_core::spans_char_count(spans)
-            }
-            _ => return,
-        };
+        let (len, after): (usize, Vec<char>) =
+            match self.doc().find_shape(te.shape).map(|s| &s.kind) {
+                Some(tracedraw_core::document::ShapeKind::Text { spans, .. }) => (
+                    tracedraw_core::spans_char_count(spans),
+                    tracedraw_core::spans_text(spans).chars().collect(),
+                ),
+                _ => return,
+            };
+        // The characters changed: the caret goes to the end of what the
+        // step put in their place (where the step took some out when it
+        // put none in).
+        let changed_at = (before != after).then(|| {
+            let prefix = before.iter().zip(&after).take_while(|(a, b)| a == b).count();
+            let room = before.len().min(after.len()) - prefix;
+            let suffix = before
+                .iter()
+                .rev()
+                .zip(after.iter().rev())
+                .take(room)
+                .take_while(|(a, b)| a == b)
+                .count();
+            (after.len() - suffix).min(len)
+        });
         // A caret at the end stays at the end (typing goes on after what
         // came back); elsewhere it stays where it was.
-        self.text_edit = Some(if at_end {
+        self.text_edit = Some(if let Some(at) = changed_at {
+            crate::app::TextEdit {
+                caret: at,
+                anchor: at,
+                ..crate::app::TextEdit::at_end(te.shape, len)
+            }
+        } else if at_end {
             crate::app::TextEdit::at_end(te.shape, len)
         } else {
             crate::app::TextEdit {
@@ -5926,6 +6025,12 @@ impl App {
             if self.text_command_keys(ctx) {
                 return;
             }
+            // Ctrl+V let go with no paste event and no press before it
+            // (the windowing layer could not read the clipboard, #5526):
+            // the text is read from the system here, as on the page.
+            if pasted_without_text.is_some() {
+                self.text_paste(None);
+            }
             self.text_keyboard(ctx);
             return;
         }
@@ -6116,7 +6221,7 @@ impl App {
                     && mods.is_none()
                     && matches!(key, Key::W | Key::K);
                 if first_pressed(*key, *mods) && !drop_key {
-                    self.pick_tool_by_key(*t, pointer_busy);
+                    self.pick_tool_by_key(*t, pointer_busy, *key == Key::Space);
                 }
                 return;
             }
@@ -6945,7 +7050,7 @@ impl App {
                             if *t == Tool::Pick && pointer_busy {
                                 continue;
                             }
-                            if self.pick_tool_by_key(*t, pointer_busy) {
+                            if self.pick_tool_by_key(*t, pointer_busy, k == Key::Space) {
                                 return;
                             }
                         }
@@ -7687,5 +7792,49 @@ mod turned_handle_tests {
         assert!(!turned_box(Affine::scale_non_uniform(-2.0, 3.0), r));
         assert!(turned_box(Affine::rotate(0.3), r));
         assert!(turned_box(Affine::skew(0.2, 0.0), r));
+    }
+}
+
+#[cfg(test)]
+mod tool_key_tests {
+    use super::*;
+
+    /// #5478: off (the start) a Pick tool key pressed on the Pick tool goes
+    /// back to the tool before; with the option on only Space does.
+    #[test]
+    fn a_tool_key_pressed_again_keeps_the_tool_when_asked() {
+        let mut app = App::headless();
+        app.choose_tool(Tool::Text);
+        app.choose_tool(Tool::Pick);
+        app.pick_tool_by_key(Tool::Pick, false, false);
+        assert_eq!(app.tool, Tool::Text, "back to the tool before");
+        app.settings.tool_key_keeps_tool = true;
+        app.choose_tool(Tool::Pick);
+        app.pick_tool_by_key(Tool::Pick, false, false);
+        assert_eq!(app.tool, Tool::Pick, "kept");
+        app.pick_tool_by_key(Tool::Pick, false, true);
+        assert_eq!(app.tool, Tool::Text, "Space still goes back");
+    }
+
+    /// #5401: a point held to 45 degrees slides along its line onto the
+    /// grid when asked; off, it stays where the angle put it.
+    #[test]
+    fn a_constrained_point_meets_the_grid_when_asked() {
+        let mut app = App::headless();
+        app.snap.grid = true;
+        let from = app.grid_geom().origin;
+        let pitch = app.grid_geom().axes[0].pitch();
+        assert!(pitch > 0.0);
+        let q = from + Vec2::new(pitch * 2.3, pitch * 2.3);
+        assert_eq!(app.grid_along_line(from, q), q, "off at first");
+        app.settings.grid_along_constrained = true;
+        let r = app.grid_along_line(from, q);
+        let geom = app.grid_geom();
+        assert!(geom.on_line(r.x, true) && geom.on_line(r.y, false), "{r:?}");
+        assert!(((r.x - from.x) - (r.y - from.y)).abs() < 1e-6, "still 45 degrees");
+        // Straight across: only x moves.
+        let h = from + Vec2::new(pitch * 3.4, 0.0);
+        let r = app.grid_along_line(from, h);
+        assert!(geom.on_line(r.x, true) && (r.y - from.y).abs() < 1e-9);
     }
 }
