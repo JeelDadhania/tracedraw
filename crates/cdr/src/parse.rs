@@ -13509,13 +13509,34 @@ pub(crate) mod tests {
             .tag(b"wtpt", tp::xyz_tag([0.77, 0.8, 0.66]))
             .tag(b"A2B0", tp::lut16_cmyk_lab_tag())
             .build();
-        let profile = tracedraw_core::icc::Profile::parse(&icc).unwrap();
-        let ink = [0.2, 0.1, 0.1, 0.0];
-        let relative = picture_lut(&profile).unwrap().eval(ink);
-        set_cmyk_picture_intent(Intent::AbsoluteColorimetric, false);
-        let absolute = picture_lut(&profile).unwrap().eval(ink);
-        set_cmyk_picture_intent(Intent::default(), false);
+        // Read through the file's own profile, as a file opens; the
+        // setting goes back to its default even when an assert fails.
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                set_cmyk_picture_intent(Intent::default(), false);
+            }
+        }
+        let _reset = Reset;
+        let tree = crate::riff::parse(&riff(b"CDRD", &body)).unwrap();
+        let pixels = |icc: &[u8], intent, black_point| {
+            set_cmyk_picture_intent(intent, black_point);
+            let (doc, _) =
+                parse_document_with(&tree, &riff(b"CDRD", &body), Version(13), Some(icc));
+            let ShapeKind::Bitmap { png, .. } = &first_shape(&doc).kind else {
+                panic!("a bitmap");
+            };
+            raw_rows(png)
+        };
+        let relative = pixels(&icc, Intent::RelativeColorimetric, false);
+        let absolute = pixels(&icc, Intent::AbsoluteColorimetric, false);
         assert_ne!(relative, absolute);
+        // Black point compensation reaches them too, on a profile whose
+        // black is a mid grey.
+        let grey_black = tp::mba_cmyk_profile();
+        let plain = pixels(&grey_black, Intent::RelativeColorimetric, false);
+        let compensated = pixels(&grey_black, Intent::RelativeColorimetric, true);
+        assert_ne!(plain, compensated);
         // Through a table, the table decides.
         let lut =
             tracedraw_core::icc::CmykLut::with_points(3, |[c, _, _, k]| Some([1.0 - c, 0.5, k]))
