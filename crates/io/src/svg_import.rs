@@ -521,6 +521,18 @@ fn finish_group(
     };
     if opacity < 1.0 {
         shape.opacity *= opacity;
+        // A group's opacity in SVG goes on the group drawn as one: its
+        // members that overlap do not show through each other. On each
+        // member, the overlap came in darker than the file shows it.
+        if matches!(&shape.kind, ShapeKind::Group { children } if children.len() > 1) {
+            shape.group_look = Some(tracedraw_core::document::GroupLook {
+                as_one: true,
+                knockout: false,
+            });
+        }
+    }
+    if let Some(m) = g.mask() {
+        mask_picture(m, &mut shape, to_page * to_affine(g.abs_transform()));
     }
     if let Some(mask) = g
         .mask()
@@ -590,6 +602,141 @@ fn mask_fill(mask: &usvg::Mask, shape: &Shape, to_page: Affine) -> Option<Fill> 
         to_page * to_affine(p.abs_transform()),
     );
     matches!(fill, Fill::Solid(_) | Fill::Fountain(_)).then_some(fill)
+}
+
+/// A luminance mask that is one picture, laid exactly over the one
+/// picture `shape` holds: the mask becomes the picture's transparency,
+/// white keeping it and black clearing it. This is how a picture with
+/// see-through parts is written by programs that keep the colours and
+/// the transparency apart (a photograph and its mask); the picture came
+/// in whole, its cut-out corners and background filled in (#5651). Any
+/// other mask is left to [`mask_fill`].
+fn mask_picture(mask: &usvg::Mask, shape: &mut Shape, to_page: Affine) {
+    if mask.kind() != usvg::MaskType::Luminance || mask.mask().is_some() {
+        return;
+    }
+    fn sole_image(g: &usvg::Group) -> Option<&usvg::Image> {
+        let [n] = g.children() else {
+            return None;
+        };
+        match n {
+            usvg::Node::Image(i) => Some(i),
+            usvg::Node::Group(g)
+                if g.clip_path().is_none() && g.mask().is_none() && g.opacity().get() >= 1.0 =>
+            {
+                sole_image(g)
+            }
+            _ => None,
+        }
+    }
+    fn sole_bitmap(s: &mut Shape) -> Option<&mut Shape> {
+        if s.opacity < 1.0 || !s.effects.is_empty() {
+            return None;
+        }
+        match &s.kind {
+            ShapeKind::Bitmap { .. } => Some(s),
+            ShapeKind::Group { children } if children.len() == 1 && s.transform == Affine::IDENTITY => {
+                let ShapeKind::Group { children } = &mut s.kind else {
+                    return None;
+                };
+                sole_bitmap(children.first_mut()?)
+            }
+            _ => None,
+        }
+    }
+    let Some(img) = sole_image(mask.root()) else {
+        return;
+    };
+    if !img.is_visible() {
+        return;
+    }
+    let Some(picture) = sole_bitmap(shape) else {
+        return;
+    };
+    let ShapeKind::Bitmap {
+        rect,
+        width_px,
+        height_px,
+        png,
+        ..
+    } = &picture.kind
+    else {
+        return;
+    };
+    let (w, h) = (*width_px, *height_px);
+    // The same place on the page: the corners of both, top left first.
+    let sz = img.size();
+    let t = to_page * to_affine(img.abs_transform());
+    let mask_corners = [
+        t * Point::new(0.0, 0.0),
+        t * Point::new(sz.width() as f64, 0.0),
+        t * Point::new(sz.width() as f64, sz.height() as f64),
+        t * Point::new(0.0, sz.height() as f64),
+    ];
+    let upright = picture.transform == Affine::IDENTITY;
+    let own = if upright {
+        // The box on the page, Y up: its top row is at `y1`.
+        [
+            Point::new(rect.x0, rect.y1),
+            Point::new(rect.x1, rect.y1),
+            Point::new(rect.x1, rect.y0),
+            Point::new(rect.x0, rect.y0),
+        ]
+    } else {
+        // In its own box, top row up (see [`convert_image`]).
+        let t = picture.transform;
+        [
+            t * Point::new(rect.x0, rect.y1),
+            t * Point::new(rect.x1, rect.y1),
+            t * Point::new(rect.x1, rect.y0),
+            t * Point::new(rect.x0, rect.y0),
+        ]
+    };
+    let near = (rect.width().abs() + rect.height().abs()).max(1e-6) * 1e-3;
+    if mask_corners
+        .iter()
+        .zip(own.iter())
+        .any(|(a, b)| (*a - *b).hypot() > near)
+    {
+        return;
+    }
+    let data: &[u8] = match img.kind() {
+        usvg::ImageKind::PNG(d)
+        | usvg::ImageKind::JPEG(d)
+        | usvg::ImageKind::GIF(d)
+        | usvg::ImageKind::WEBP(d) => d,
+        usvg::ImageKind::SVG(_) => return,
+    };
+    let Some((mask_png, mw, mh)) = decoded_png(data) else {
+        return;
+    };
+    let (Ok(mask_px), Ok(own_px)) = (
+        image::load_from_memory_with_format(&mask_png, image::ImageFormat::Png),
+        image::load_from_memory_with_format(png, image::ImageFormat::Png),
+    ) else {
+        return;
+    };
+    // How much each pixel keeps: the mask's brightness times its own
+    // opacity, at the picture's size.
+    let mut keep = mask_px.to_luma_alpha8();
+    if (mw, mh) != (w, h) {
+        keep = image::imageops::resize(&keep, w, h, image::imageops::FilterType::Triangle);
+    }
+    let mut out = own_px.to_rgba8();
+    if out.dimensions() != (w, h) {
+        return;
+    }
+    for (px, k) in out.pixels_mut().zip(keep.pixels()) {
+        let share = u32::from(k[0]) * u32::from(k[1]);
+        px[3] = ((u32::from(px[3]) * share + 32_512) / 65_025) as u8;
+    }
+    let new_png = crate::svg::encode_png(w, h, out.as_raw());
+    if new_png.is_empty() {
+        return;
+    }
+    if let ShapeKind::Bitmap { png, .. } = &mut picture.kind {
+        *png = new_png.into();
+    }
 }
 
 fn group_of(children: Vec<Shape>, ids: &mut IdSource) -> Shape {
@@ -666,15 +813,42 @@ fn convert_path(p: &usvg::Path, to_page: Affine, ids: &mut IdSource) -> Option<S
     let bounds = bbox(&path);
     let mut shape = Shape::new(ShapeId(ids.shape().0), ShapeKind::Path { path, closed });
     shape.fill = match p.fill() {
-        // A gradient's points are in the path's user space: placed on the
-        // page by the path's own transform as well (the viewBox scale and
-        // the groups'), not by the page flip alone.
-        Some(f) => convert_paint(f.paint(), f.opacity().get() as f64, bounds, t),
+        // A pattern: its tile's own objects repeated as a vector
+        // pattern (it came in as a flat grey).
+        Some(f) => match f.paint() {
+            usvg::Paint::Pattern(patt) => convert_pattern(patt, t, ids)
+                .unwrap_or(Fill::Solid(Color::rgb8(128, 128, 128))),
+            // A gradient's points are in the path's user space: placed on
+            // the page by the path's own transform as well (the viewBox
+            // scale and the groups'), not by the page flip alone.
+            paint => convert_paint(paint, f.opacity().get() as f64, bounds, t),
+        },
         None => Fill::None,
     };
-    shape.stroke = p.stroke().map(|s| convert_stroke(s, t));
+    shape.stroke = p.stroke().map(|s| convert_stroke(s, t, bounds));
     if !p.id().is_empty() {
         shape.name = Some(p.id().to_string());
+    }
+    // The fill's and the outline's own opacity (fill-opacity and
+    // stroke-opacity): the object's when only one of them is painted;
+    // with both, the fill and the outline as two objects, each with its
+    // own, as SVG paints them one over the other (one object's opacity
+    // would hide the fill under the outline's inner half). They were
+    // left out, so see-through shapes came in solid.
+    let fill_opacity = p.fill().map(|f| f.opacity().get() as f64);
+    let stroke_opacity = p.stroke().map(|s| s.opacity().get() as f64);
+    match (fill_opacity, stroke_opacity) {
+        (Some(f), Some(s)) if f < 1.0 || s < 1.0 => {
+            let mut outline = shape.clone();
+            outline.id = ShapeId(ids.shape().0);
+            outline.fill = Fill::None;
+            outline.opacity = s;
+            shape.stroke = None;
+            shape.opacity = f;
+            return Some(group_of(vec![shape, outline], ids));
+        }
+        (Some(o), _) | (None, Some(o)) => shape.opacity = o,
+        (None, None) => {}
     }
     Some(shape)
 }
@@ -713,7 +887,8 @@ fn rgb(c: usvg::Color) -> Color {
 }
 
 fn convert_paint(paint: &usvg::Paint, opacity: f64, bounds: Rect, to_page: Affine) -> Fill {
-    let _ = opacity; // per-shape fill opacity is folded into the colour below
+    // The fill's own opacity goes on the object (see `convert_path`).
+    let _ = opacity;
     match paint {
         usvg::Paint::Color(c) => Fill::Solid(rgb(*c)),
         usvg::Paint::LinearGradient(g) => {
@@ -724,14 +899,40 @@ fn convert_paint(paint: &usvg::Paint, opacity: f64, bounds: Rect, to_page: Affin
             let a = t * Point::new(g.x1() as f64, g.y1() as f64);
             let b = t * Point::new(g.x2() as f64, g.y2() as f64);
             let angle = (b - a).atan2().to_degrees();
-            Fill::Fountain(Fountain {
+            // Where the gradient's line lies, not only its angle: a line
+            // across part of the object came in spread over all of it.
+            let (p1, p2) = (
+                Point::new(g.x1() as f64, g.y1() as f64),
+                Point::new(g.x2() as f64, g.y2() as f64),
+            );
+            let mut across =
+                t * (p1 + tracedraw_core::geometry::Vec2::new(-(p2.y - p1.y), p2.x - p1.x));
+            // Reflect or repeat beyond the line: the line stretched over
+            // the whole object, the colours run there that many times.
+            let d = p2 - p1;
+            let along = |u: Point| (u - p1).dot(d) / d.hypot2();
+            let (mut a, mut b) = (a, b);
+            let mut cycles = None;
+            if let Some((k0, k1, repeat)) = spread_cycles(g.spread_method(), bounds, t, along) {
+                let (sa, sb, sk) = (a, b, across);
+                a = sa + (sb - sa) * k0;
+                b = sa + (sb - sa) * k1;
+                across = a + (sk - sa) * (k1 - k0);
+                cycles = Some((repeat, (k1 - k0) as u32));
+            }
+            let mut f = Fountain {
                 kind: FountainKind::Linear,
                 stops,
                 angle,
                 offset: Point::ZERO,
                 edge_pad: 0.0,
                 ..Default::default()
-            })
+            };
+            if let Some((repeat, n)) = cycles {
+                f.repeat = repeat;
+                f.repeats = n;
+            }
+            crate::place_fountain(Fill::Fountain(f), Some([a, b, across]), bounds)
         }
         usvg::Paint::RadialGradient(g) => {
             let stops = convert_stops(g.stops());
@@ -746,17 +947,189 @@ fn convert_paint(paint: &usvg::Paint, opacity: f64, bounds: Rect, to_page: Affin
             } else {
                 Point::ZERO
             };
-            Fill::Fountain(Fountain {
+            // The circle where it lies, with its size (only its centre
+            // was kept, the circle then as big as the object).
+            let mut r = g.r().get() as f64;
+            let centre = Point::new(g.cx() as f64, g.cy() as f64);
+            // Reflect or repeat beyond the circle: the circle grown over
+            // the whole object, the colours run there that many times.
+            let mut f = Fountain {
                 kind: FountainKind::Radial,
                 stops,
                 angle: 0.0,
                 offset: off,
                 edge_pad: 0.0,
                 ..Default::default()
-            })
+            };
+            if r > 0.0 {
+                let out = |u: Point| (u - centre).hypot() / r;
+                if let Some((_, k1, repeat)) = spread_cycles(g.spread_method(), bounds, t, out) {
+                    r *= k1;
+                    f.repeat = repeat;
+                    f.repeats = k1 as u32;
+                }
+            }
+            let frame = (r > 0.0).then(|| {
+                [
+                    c,
+                    t * (centre + tracedraw_core::geometry::Vec2::new(r, 0.0)),
+                    t * (centre + tracedraw_core::geometry::Vec2::new(0.0, r)),
+                ]
+            });
+            crate::place_fountain(Fill::Fountain(f), frame, bounds)
         }
         usvg::Paint::Pattern(_) => Fill::Solid(Color::rgb8(128, 128, 128)),
     }
+}
+
+/// An SVG pattern as a vector pattern: the objects of its tile in the
+/// tile's millimetres (Y up, from its bottom left corner) and the tiles
+/// placed, turned and slanted on the page as the pattern's transform and
+/// `t` (the painted object's user space to the page) put them. `None`
+/// when the tile holds nothing that converts or cannot be placed so.
+fn convert_pattern(patt: &usvg::Pattern, t: Affine, ids: &mut IdSource) -> Option<Fill> {
+    let r = patt.rect();
+    let (x, y, w, h) = (r.x() as f64, r.y() as f64, r.width() as f64, r.height() as f64);
+    // The tile's content (origin at the tile's top left corner, Y down)
+    // to the page.
+    let content = t * to_affine(patt.transform()) * Affine::translate((x, y));
+    // Content to the tile's own space with Y up, unless the pattern is
+    // mirrored on the page, where the content's Y down is already up.
+    let flip = Affine::translate((0.0, h)) * Affine::scale_non_uniform(1.0, -1.0);
+    let local = if (content * flip.inverse()).determinant() > 0.0 {
+        flip
+    } else {
+        Affine::IDENTITY
+    };
+    // The tile's space to the page: offset, turn, slant and scale.
+    let n = content * local.inverse();
+    let [a, b, c, d, e, f] = n.as_coeffs();
+    let sx = a.hypot(b);
+    if sx < 1e-12 || n.determinant() <= 0.0 {
+        return None;
+    }
+    let turn = b.atan2(a);
+    let (cos, sin) = (turn.cos(), turn.sin());
+    let along = c * cos + d * sin;
+    let sy = -c * sin + d * cos;
+    let slant = (along / sy).atan().to_degrees();
+    if !(sy > 1e-12 && slant.abs() < 89.0) {
+        return None;
+    }
+    let to_tile = Affine::scale_non_uniform(sx, sy) * local;
+    let mut shapes = Vec::new();
+    pattern_shapes(
+        patt.root(),
+        to_affine(patt.root().transform()),
+        to_tile,
+        ids,
+        &mut shapes,
+    );
+    if shapes.is_empty() {
+        return None;
+    }
+    let tile = Size::new(
+        (w * sx).max(tracedraw_core::Pattern::MIN_TILE_MM),
+        (h * sy).max(tracedraw_core::Pattern::MIN_TILE_MM),
+    );
+    Some(Fill::Pattern(tracedraw_core::Pattern::Vector {
+        shapes,
+        tile,
+        placement: tracedraw_core::style::PatternPlacement {
+            offset_x: e,
+            offset_y: f,
+            rotation: turn.to_degrees(),
+            skew: slant,
+            ..Default::default()
+        },
+    }))
+}
+
+/// The objects of a pattern's tile under `g`, `acc` the transform of the
+/// groups above them from the tile's content and `to_tile` the content to
+/// the tile's millimetres. The groups' transforms are followed here, not
+/// the absolute ones the parser keeps: those miss the scale it puts on a
+/// tile's content for a view box or the object's box.
+fn pattern_shapes(
+    g: &usvg::Group,
+    acc: Affine,
+    to_tile: Affine,
+    ids: &mut IdSource,
+    out: &mut Vec<Shape>,
+) {
+    for node in g.children() {
+        match node {
+            usvg::Node::Group(cg) => {
+                let start = out.len();
+                pattern_shapes(cg, acc * to_affine(cg.transform()), to_tile, ids, out);
+                let opacity = cg.opacity().get() as f64;
+                if opacity < 1.0 {
+                    for s in &mut out[start..] {
+                        s.opacity *= opacity;
+                    }
+                }
+            }
+            usvg::Node::Path(p) => {
+                let own = to_affine(p.abs_transform());
+                if own.determinant().abs() > 1e-12 {
+                    out.extend(convert_path(p, to_tile * acc * own.inverse(), ids));
+                }
+            }
+            usvg::Node::Image(img) => {
+                let own = to_affine(img.abs_transform());
+                if own.determinant().abs() > 1e-12 {
+                    out.extend(convert_image(img, to_tile * acc * own.inverse(), ids));
+                }
+            }
+            usvg::Node::Text(_) => {}
+        }
+    }
+}
+
+/// For a gradient that reflects or repeats past its line or circle
+/// (`spreadMethod`), the stretch of the gradient that covers the object
+/// whose box on the page is `bounds`: the first and last cycle (`k0` not
+/// after 0, `k1` not before 1, as many cycles as [`Fountain::MAX_REPEATS`]
+/// at most) and how the colours repeat. `t` places the gradient's space
+/// on the page and `param` is where a point of that space falls on the
+/// gradient (0 at its start, 1 at its end). `None` when the gradient pads
+/// or already covers the object: it then keeps its line, its end colours
+/// beyond it.
+fn spread_cycles(
+    spread: usvg::SpreadMethod,
+    bounds: Rect,
+    t: Affine,
+    param: impl Fn(Point) -> f64,
+) -> Option<(f64, f64, tracedraw_core::style::FountainRepeat)> {
+    use tracedraw_core::style::FountainRepeat;
+    let repeat = match spread {
+        usvg::SpreadMethod::Pad => return None,
+        usvg::SpreadMethod::Reflect => FountainRepeat::Mirror,
+        usvg::SpreadMethod::Repeat => FountainRepeat::Repeat,
+    };
+    if t.determinant().abs() < 1e-12 {
+        return None;
+    }
+    let inv = t.inverse();
+    let corners = [
+        Point::new(bounds.x0, bounds.y0),
+        Point::new(bounds.x1, bounds.y0),
+        Point::new(bounds.x0, bounds.y1),
+        Point::new(bounds.x1, bounds.y1),
+    ];
+    let ts: Vec<f64> = corners.iter().map(|c| param(inv * *c)).collect();
+    let lo = ts.iter().copied().fold(f64::INFINITY, f64::min);
+    let hi = ts.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    if !(lo.is_finite() && hi.is_finite()) || (lo >= -1e-9 && hi <= 1.0 + 1e-9) {
+        return None;
+    }
+    let mut k0 = lo.floor().min(0.0);
+    let k1 = hi.ceil().max(1.0);
+    // A reflected run starts each even cycle forward, as the first one.
+    if repeat == FountainRepeat::Mirror && (k0 as i64) % 2 != 0 {
+        k0 -= 1.0;
+    }
+    (k1 - k0 <= f64::from(Fountain::MAX_REPEATS)).then_some((k0, k1, repeat))
 }
 
 fn convert_stops(stops: &[usvg::Stop]) -> Vec<Stop> {
@@ -774,7 +1147,18 @@ fn convert_stops(stops: &[usvg::Stop]) -> Vec<Stop> {
     out
 }
 
-fn convert_stroke(s: &usvg::Stroke, t: Affine) -> Stroke {
+fn convert_stroke(s: &usvg::Stroke, t: Affine, bounds: Rect) -> Stroke {
+    // A gradient outline keeps its gradient as the outline's own fill,
+    // placed as a fill's (it came in as its first colour alone).
+    let fill = match s.paint() {
+        usvg::Paint::LinearGradient(_) | usvg::Paint::RadialGradient(_) => {
+            match convert_paint(s.paint(), 1.0, bounds, t) {
+                f @ Fill::Fountain(_) => Some(Box::new(f)),
+                _ => None,
+            }
+        }
+        _ => None,
+    };
     let color = match s.paint() {
         usvg::Paint::Color(c) => rgb(*c),
         usvg::Paint::LinearGradient(g) => g
@@ -815,6 +1199,7 @@ fn convert_stroke(s: &usvg::Stroke, t: Affine) -> Stroke {
         },
         dash,
         miter_limit: Stroke::miter_angle_from_ratio(s.miterlimit().get() as f64),
+        fill,
         ..Default::default()
     }
 }
@@ -829,9 +1214,14 @@ fn convert_image(img: &usvg::Image, to_page: Affine, ids: &mut IdSource) -> Opti
             let (w, h) = png_size(&data)?;
             (data.as_ref().clone(), w, h)
         }
-        // Other encodings are left to the host application's image decoder;
-        // here only PNG is embedded directly.
-        _ => return None,
+        // A JPEG, GIF or WebP picture becomes a PNG, as the document
+        // keeps its bitmaps; they were left out, so a drawing with
+        // photographs in it opened without them (#5651).
+        usvg::ImageKind::JPEG(data) | usvg::ImageKind::GIF(data) | usvg::ImageKind::WEBP(data) => {
+            decoded_png(data)?
+        }
+        // A drawing inside the drawing is not read.
+        usvg::ImageKind::SVG(_) => return None,
     };
     let t = to_page * to_affine(img.abs_transform());
     let sz = img.size();
@@ -865,6 +1255,26 @@ fn convert_image(img: &usvg::Image, to_page: Affine, ids: &mut IdSource) -> Opti
     Some(shape)
 }
 
+/// The most pixels a picture of an SVG file may have to be decoded.
+const MAX_PICTURE_PIXELS: u64 = 120_000_000;
+
+/// A JPEG, GIF (its first frame) or WebP picture as a PNG with its size
+/// in pixels; `None` when it does not decode or is too large.
+fn decoded_png(data: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
+    let reader = || {
+        image::ImageReader::new(std::io::Cursor::new(data))
+            .with_guessed_format()
+            .ok()
+    };
+    let (w, h) = reader()?.into_dimensions().ok()?;
+    if w == 0 || h == 0 || u64::from(w) * u64::from(h) > MAX_PICTURE_PIXELS {
+        return None;
+    }
+    let img = reader()?.decode().ok()?.to_rgba8();
+    let png = crate::svg::encode_png(w, h, img.as_raw());
+    (!png.is_empty()).then_some((png, w, h))
+}
+
 /// Width and height from a PNG header (IHDR).
 fn png_size(data: &[u8]) -> Option<(u32, u32)> {
     if data.len() < 24 || &data[1..4] != b"PNG" {
@@ -878,6 +1288,87 @@ fn png_size(data: &[u8]) -> Option<(u32, u32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #5651: pictures stored as JPEG, GIF or WebP come in as bitmaps,
+    /// in their place and at their size, like PNG ones.
+    #[test]
+    fn jpeg_gif_and_webp_pictures_are_read() {
+        use base64::Engine as _;
+        let px = image::RgbImage::from_fn(8, 4, |x, _| image::Rgb([if x < 4 { 250 } else { 10 }, 20, 30]));
+        for (format, mime) in [
+            (image::ImageFormat::Jpeg, "image/jpeg"),
+            (image::ImageFormat::Gif, "image/gif"),
+            (image::ImageFormat::WebP, "image/webp"),
+        ] {
+            let mut bytes = std::io::Cursor::new(Vec::new());
+            image::DynamicImage::ImageRgb8(px.clone())
+                .write_to(&mut bytes, format)
+                .expect("encodes");
+            let b64 = base64::engine::general_purpose::STANDARD.encode(bytes.into_inner());
+            let svg = format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="96" height="96" viewBox="0 0 96 96"><image id="photo" x="24" y="48" width="48" height="24" xlink:href="data:{mime};base64,{b64}"/></svg>"#
+            );
+            let mut ids = IdSource::default();
+            let out = parse(&svg, &mut ids).expect("parses");
+            assert_eq!(out.shapes.len(), 1, "{mime}");
+            // The picture, in the group its id makes.
+            let picture = match &out.shapes[0].kind {
+                ShapeKind::Group { children } => &children[0],
+                _ => &out.shapes[0],
+            };
+            let ShapeKind::Bitmap { rect, width_px, height_px, png, .. } = &picture.kind else {
+                panic!("{mime}: not a bitmap");
+            };
+            assert_eq!((*width_px, *height_px), (8, 4), "{mime}");
+            let mm = 25.4 / 96.0;
+            assert!((rect.x0 - 24.0 * mm).abs() < 1e-6 && (rect.width() - 48.0 * mm).abs() < 1e-6);
+            assert!((rect.y1 - 48.0 * mm).abs() < 1e-6 && (rect.height() - 24.0 * mm).abs() < 1e-6);
+            let back = image::load_from_memory(png).expect("a PNG").to_rgba8();
+            assert!(back.get_pixel(1, 1)[0] > 200 && back.get_pixel(6, 1)[0] < 60, "{mime}");
+        }
+        // A picture that does not decode is left out, the rest is read.
+        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="96" height="96"><image width="10" height="10" href="data:image/jpeg;base64,/9j/4AAQSkZJRg=="/><rect width="10" height="10"/></svg>"#;
+        let mut ids = IdSource::default();
+        let out = parse(svg, &mut ids).expect("parses");
+        assert!(out.shapes.iter().all(|s| !matches!(s.kind, ShapeKind::Bitmap { .. })));
+    }
+
+    /// #5651: a picture under a mask that is a picture of the same place
+    /// (colours and transparency kept apart) comes in with the mask as
+    /// its transparency.
+    #[test]
+    fn a_picture_mask_becomes_the_pictures_transparency() {
+        use base64::Engine as _;
+        let b64 = |img: image::DynamicImage, format| {
+            let mut bytes = std::io::Cursor::new(Vec::new());
+            img.write_to(&mut bytes, format).expect("encodes");
+            base64::engine::general_purpose::STANDARD.encode(bytes.into_inner())
+        };
+        let photo = image::RgbImage::from_pixel(8, 4, image::Rgb([200, 30, 30]));
+        let mask = image::GrayImage::from_fn(8, 4, |x, _| image::Luma([if x < 4 { 255 } else { 0 }]));
+        let svg = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="96" height="96" viewBox="0 0 96 96"><defs><mask id="m"><g transform="matrix(3,0,0,3,24,48)"><image width="8" height="4" xlink:href="data:image/png;base64,{}"/></g></mask></defs><g mask="url(#m)"><g transform="matrix(3,0,0,3,24,48)"><image id="photo" width="8" height="4" xlink:href="data:image/jpeg;base64,{}"/></g></g></svg>"#,
+            b64(image::DynamicImage::ImageLuma8(mask), image::ImageFormat::Png),
+            b64(image::DynamicImage::ImageRgb8(photo), image::ImageFormat::Jpeg),
+        );
+        let mut ids = IdSource::default();
+        let out = parse(&svg, &mut ids).expect("parses");
+        fn bitmap(s: &Shape) -> Option<&Shape> {
+            match &s.kind {
+                ShapeKind::Bitmap { .. } => Some(s),
+                ShapeKind::Group { children } => children.iter().find_map(bitmap),
+                _ => None,
+            }
+        }
+        let picture = out.shapes.iter().find_map(bitmap).expect("the picture");
+        let ShapeKind::Bitmap { png, .. } = &picture.kind else {
+            unreachable!()
+        };
+        let px = image::load_from_memory(png).expect("a PNG").to_rgba8();
+        assert_eq!(px.get_pixel(1, 1)[3], 255, "kept where the mask is white");
+        assert_eq!(px.get_pixel(6, 2)[3], 0, "cleared where it is black");
+        assert!(px.get_pixel(1, 1)[0] > 150);
+    }
 
     #[test]
     fn rect_and_gradient_round_trip_to_page_space() {
@@ -1296,5 +1787,146 @@ mod mask_tests {
         assert!((f.angle - 90.0).abs() < 1.0, "{}", f.angle);
         assert_eq!(f.stops.first().unwrap().color.to_rgb8(), [255, 255, 255]);
         assert_eq!(f.stops.last().unwrap().color.to_rgb8(), [0, 0, 0]);
+    }
+}
+
+#[cfg(test)]
+mod paint_tests {
+    use super::*;
+    use tracedraw_core::style::FountainRepeat;
+
+    fn shapes(body: &str) -> Vec<Shape> {
+        let svg = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="80" viewBox="0 0 100 80">{body}</svg>"#
+        );
+        parse(&svg, &mut IdSource::default()).expect("parses").shapes
+    }
+
+    /// The page point of an SVG point of these drawings (px, Y down).
+    fn page(x: f64, y: f64) -> Point {
+        Point::new(x * PX_TO_MM, (80.0 - y) * PX_TO_MM)
+    }
+
+    /// `fill-opacity` and `stroke-opacity` were left out, so see-through
+    /// shapes came in solid. One painted part: the object's opacity; both:
+    /// the fill and the outline apart, each with its own, as SVG paints
+    /// them one over the other.
+    #[test]
+    fn fill_and_stroke_opacity_are_kept() {
+        let s = shapes(r#"<rect x="10" y="10" width="40" height="30" fill="red" fill-opacity="0.4"/>"#);
+        assert_eq!(s.len(), 1);
+        assert!((s[0].opacity - 0.4).abs() < 1e-6, "{}", s[0].opacity);
+        let s = shapes(
+            r#"<rect x="10" y="10" width="40" height="30" fill="red" fill-opacity="0.5" stroke="blue" stroke-width="4" stroke-opacity="0.25"/>"#,
+        );
+        let ShapeKind::Group { children } = &s[0].kind else {
+            panic!("{:?}", s[0].kind);
+        };
+        assert_eq!(children.len(), 2);
+        let (fill, outline) = (&children[0], &children[1]);
+        assert!(fill.stroke.is_none() && matches!(fill.fill, Fill::Solid(_)));
+        assert!((fill.opacity - 0.5).abs() < 1e-6, "{}", fill.opacity);
+        assert!(outline.stroke.is_some() && matches!(outline.fill, Fill::None));
+        assert!((outline.opacity - 0.25).abs() < 1e-6, "{}", outline.opacity);
+        // Opaque, one object as before.
+        let s = shapes(r#"<rect x="10" y="10" width="40" height="30" fill="red" stroke="blue"/>"#);
+        assert!(matches!(s[0].kind, ShapeKind::Path { .. }) && s[0].opacity == 1.0);
+    }
+
+    /// A group's opacity goes on the group drawn as one, as SVG draws it:
+    /// on each member, two overlapping members showed through each other.
+    #[test]
+    fn a_groups_opacity_is_drawn_on_the_whole_group() {
+        let s = shapes(
+            r#"<g opacity="0.5"><rect x="10" y="10" width="40" height="40" fill="red"/><rect x="30" y="30" width="40" height="40" fill="blue"/></g>"#,
+        );
+        assert_eq!(s.len(), 1);
+        assert!((s[0].opacity - 0.5).abs() < 1e-6);
+        assert!(s[0].group_look.is_some_and(|l| l.as_one), "{:?}", s[0].group_look);
+    }
+
+    /// `spreadMethod` reflect and repeat: the colours run again past the
+    /// gradient's line or circle, over the whole object (they held the
+    /// end colours there).
+    #[test]
+    fn reflected_and_repeated_gradients_run_over_the_object() {
+        for (method, repeat) in [("reflect", FountainRepeat::Mirror), ("repeat", FountainRepeat::Repeat)] {
+            let s = shapes(&format!(
+                r#"<defs><linearGradient id="g" gradientUnits="userSpaceOnUse" x1="30" y1="0" x2="40" y2="0" spreadMethod="{method}"><stop offset="0" stop-color="black"/><stop offset="1" stop-color="white"/></linearGradient></defs><rect x="5" y="5" width="80" height="60" fill="url(#g)"/>"#
+            ));
+            let Fill::Fountain(f) = &s[0].fill else {
+                panic!("{method}: {:?}", s[0].fill);
+            };
+            assert_eq!(f.repeat, repeat, "{method}");
+            let b = bbox(&s[0].page_path());
+            let grey = |x: f64| {
+                let t = f.param_at(b, page(x, 30.0)).expect("a linear run");
+                f64::from(f.color_at(t).to_rgb8()[0])
+            };
+            // Inside the line, as before; past it, the run again.
+            assert!((grey(35.0) - 127.0).abs() < 12.0, "{method}: {}", grey(35.0));
+            let (past, before) = match method {
+                // 42 is 2 past the white end, 26 is 4 before the black one.
+                "reflect" => (204.0, 102.0),
+                _ => (51.0, 153.0),
+            };
+            assert!((grey(42.0) - past).abs() < 12.0, "{method}: {}", grey(42.0));
+            assert!((grey(26.0) - before).abs() < 12.0, "{method}: {}", grey(26.0));
+        }
+        let s = shapes(
+            r#"<defs><radialGradient id="g" gradientUnits="userSpaceOnUse" cx="45" cy="35" r="10" spreadMethod="repeat"><stop offset="0" stop-color="black"/><stop offset="1" stop-color="white"/></radialGradient></defs><rect x="5" y="5" width="80" height="60" fill="url(#g)"/>"#,
+        );
+        let Fill::Fountain(f) = &s[0].fill else {
+            panic!("{:?}", s[0].fill);
+        };
+        assert_eq!(f.repeat, FountainRepeat::Repeat);
+        let b = bbox(&s[0].page_path());
+        let t = f.param_at(b, page(60.0, 35.0)).expect("a radial run");
+        // 15 from the centre: half way through the second ring.
+        assert!((f64::from(f.color_at(t).to_rgb8()[0]) - 127.0).abs() < 12.0);
+    }
+
+    /// A gradient outline keeps its gradient as the outline's own fill
+    /// (it came in as its first colour).
+    #[test]
+    fn a_gradient_outline_keeps_its_gradient() {
+        let s = shapes(
+            r#"<defs><linearGradient id="g"><stop offset="0" stop-color="red"/><stop offset="1" stop-color="blue"/></linearGradient></defs><path d="M10 40 Q50 0 90 40" fill="none" stroke="url(#g)" stroke-width="6"/>"#,
+        );
+        let stroke = s[0].stroke.as_ref().expect("an outline");
+        let Some(Fill::Fountain(f)) = stroke.fill.as_deref() else {
+            panic!("{:?}", stroke.fill);
+        };
+        assert_eq!(f.first_color().to_rgb8(), [255, 0, 0]);
+        assert_eq!(f.last_color().to_rgb8(), [0, 0, 255]);
+    }
+
+    /// A pattern comes in as a vector pattern of its tile's objects,
+    /// placed and turned as the file has it (it came in a flat grey).
+    #[test]
+    fn a_pattern_becomes_a_vector_pattern() {
+        let s = shapes(
+            r#"<defs><pattern id="p" width="10" height="8" patternUnits="userSpaceOnUse" patternTransform="translate(3 2) rotate(30)"><rect width="5" height="8" fill="black"/></pattern></defs><rect x="10" y="10" width="80" height="60" fill="url(#p)"/>"#,
+        );
+        let Fill::Pattern(tracedraw_core::Pattern::Vector { shapes, tile, placement }) = &s[0].fill else {
+            panic!("{:?}", s[0].fill);
+        };
+        assert_eq!(shapes.len(), 1);
+        assert!((tile.width - 10.0 * PX_TO_MM).abs() < 1e-6, "{tile:?}");
+        assert!((tile.height - 8.0 * PX_TO_MM).abs() < 1e-6, "{tile:?}");
+        // Turned 30 degrees clockwise on the screen: -30 with Y up.
+        assert!((placement.rotation + 30.0).abs() < 1e-6, "{}", placement.rotation);
+        assert!(placement.skew.abs() < 1e-6, "{}", placement.skew);
+        // The tile's bottom left corner: (0, 8) of the pattern's space.
+        let corner = page(3.0, 2.0)
+            + (Affine::rotate((-30f64).to_radians()) * Point::new(0.0, -8.0 * PX_TO_MM)).to_vec2();
+        assert!(
+            (placement.offset_x - corner.x).abs() < 1e-6 && (placement.offset_y - corner.y).abs() < 1e-6,
+            "{placement:?} {corner:?}"
+        );
+        // The bar fills the tile's left half, all of its height.
+        let bar = bbox(&shapes[0].page_path());
+        assert!(bar.x0.abs() < 1e-6 && (bar.x1 - 5.0 * PX_TO_MM).abs() < 1e-6, "{bar:?}");
+        assert!(bar.y0.abs() < 1e-6 && (bar.y1 - 8.0 * PX_TO_MM).abs() < 1e-6, "{bar:?}");
     }
 }

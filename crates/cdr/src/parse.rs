@@ -238,6 +238,8 @@ const ARG_LEGACY_TRANSFORM: u32 = 100;
 pub(crate) const ARG_STYLE_STRING: u32 = 201;
 pub(crate) const ARG_NAME: u32 = 1000;
 pub(crate) const ARG_OPACITY: u32 = 8000;
+/// Where a linear fountain fill starts and ends (versions 13 to 15).
+const ARG_FILL_AXIS: u32 = 12010;
 const ARG_POLYGON: u32 = 11000;
 /// The contents of a clip container (versions 12, 25 and 27 seen): the
 /// `spnd` number of a group in the document's `LIST clpt`, then three
@@ -349,6 +351,10 @@ fn name_weight(span: &mut TextSpan, weight: Option<u16>) {
     span.bold = false;
 }
 const DEFAULT_SIZE_PT: f64 = 24.0;
+/// The width of the space of the common sans faces (Arial and its
+/// metric twins: 569 of 2048 units), as a share of the em: the range
+/// kerning of a version 16+ file is a fraction of it (#5578).
+pub(crate) const SPACE_EM: f64 = 569.0 / 2048.0;
 
 /// Object types stored in the `loda` header.
 pub(crate) const OBJ_RECT: u32 = 0x01;
@@ -479,7 +485,7 @@ const ARG_MESH: u32 = 19150;
 /// drawing of #1238 (version 27) the highlights hold 7 and 29, and the
 /// shades 8 and 9, and drawn so they match its reference picture, where
 /// drawn as Normal they lay over the paint as flat grey patches.
-fn style_merge_mode(code: i64) -> Option<tracedraw_core::live::MergeMode> {
+pub(crate) fn style_merge_mode(code: i64) -> Option<tracedraw_core::live::MergeMode> {
     use tracedraw_core::live::MergeMode as M;
     Some(match code {
         0 => M::Normal,
@@ -512,6 +518,15 @@ fn style_merge_mode(code: i64) -> Option<tracedraw_core::live::MergeMode> {
         36 => M::Exclusion,
         _ => return None,
     })
+}
+
+/// The code of a merge mode in a version 16+ style string's transparency
+/// `mode` and the transparency record (the inverse of
+/// [`style_merge_mode`], #5620).
+pub(crate) fn merge_mode_code(m: tracedraw_core::live::MergeMode) -> i64 {
+    (0..=36)
+        .find(|c| style_merge_mode(*c) == Some(m))
+        .unwrap_or(0)
 }
 
 /// The largest mesh read, in nodes.
@@ -2818,10 +2833,30 @@ impl<'a> Ctx<'a> {
             span.italic = i;
         }
         if let Some(u) = style.underline {
-            span.underline = u.into();
+            span.underline = u;
         }
         if let Some(t) = style.strikethrough {
-            span.strikethrough = t.into();
+            span.strikethrough = t;
+        }
+        if let Some(p) = style.position {
+            span.position = p;
+        }
+        // The letters' case and capitals features (#5578): all capitals
+        // are drawn so; small capitals and the others go to the font's
+        // OpenType forms.
+        if style.caps == Some(2) {
+            span.all_caps = true;
+        }
+        if let Some(tags) = &style.caps_features {
+            for tag in tags {
+                span.set_feature(tag, Some(true));
+            }
+        }
+        // Range kerning (#5578), kept as a fraction of the space, the
+        // span's as a share of the em: the space of the common sans faces
+        // is 0.278 em wide.
+        if let Some(k) = style.range_kern.filter(|k| k.is_finite()) {
+            span.tracking_pct = (k * SPACE_EM * 100.0).clamp(-100.0, 1000.0);
         }
         if let Some(c) = style.char_shift {
             span.angle_deg = c.angle_deg;
@@ -3096,7 +3131,11 @@ impl<'a> Ctx<'a> {
                                 && last.outline == span.outline
                                 && last.angle_deg == span.angle_deg
                                 && last.offset_x_pct == span.offset_x_pct
-                                && last.baseline_shift_pt == span.baseline_shift_pt =>
+                                && last.baseline_shift_pt == span.baseline_shift_pt
+                                && last.position == span.position
+                                && last.all_caps == span.all_caps
+                                && last.features == span.features
+                                && last.tracking_pct == span.tracking_pct =>
                         {
                             last.text.push_str(&span.text)
                         }
@@ -5259,6 +5298,9 @@ impl<'a> Ctx<'a> {
         // Where a version 15 graded transparency starts and ends, in the
         // object's own space.
         let mut v15_mask_axis: Option<(Point, Point)> = None;
+        // Where a linear fountain fill starts and ends, in the object's own
+        // space (argument 12010 before version 16, #5587).
+        let mut fill_axis: Option<(Point, Point)> = None;
         // A version 16+ uniform transparency held in argument 8000 (#1706).
         let mut record_opacity: Option<f64> = None;
         // A version 16+ transparency record read on its own, for a style
@@ -5310,6 +5352,9 @@ impl<'a> Ctx<'a> {
                         transform = self.outer_transform * t.after * t.before;
                         v3_envelope_of = t.envelope.map(|(r, f)| (t.before, r, f, t.after));
                     }
+                }
+                ARG_FILL_AXIS if (13..16).contains(&self.v) => {
+                    fill_axis = self.read_fill_axis(d, *arg);
                 }
                 ARG_FILL if self.v >= 4 => {
                     if let Some(fid) = self.reader_at(d, arg.off).u32() {
@@ -5663,6 +5708,12 @@ impl<'a> Ctx<'a> {
         if let Some(turn) = vertical_font_text(&mut kind) {
             transform *= turn;
         }
+        // The fill's angle as the file gives it, in the object's own
+        // space, where its two points are (#5587).
+        let fill_angle = match &fill {
+            Fill::Fountain(f) => Some(f.angle),
+            _ => None,
+        };
         // The fill's angle is measured from the object's x axis (#1257).
         if let Fill::Fountain(f) = &mut fill {
             crate::turn_fountain(f, fill_axes.unwrap_or(transform), 1.0);
@@ -5794,6 +5845,43 @@ impl<'a> Ctx<'a> {
         }
         if let Some(e) = perspective {
             shape.effects.push(e);
+        }
+        // The fill runs between the points its object keeps for it
+        // (#5587), when they agree with the fill's own angle: the edge
+        // pad only says how long the run is, not where it lies.
+        if let Some((start, end)) = fill_axis {
+            use tracedraw_core::geometry::Shape as _;
+            let d = end - start;
+            // A mirrored object keeps its points as they were before
+            // the mirror and its fill's angle with the sign turned
+            // (#5723: a bar mirrored left to right, angle -90 with the
+            // points running up; its copy that is not mirrored holds
+            // the same points and the angle as it is).
+            let mirrored = shape.transform.determinant() < 0.0;
+            let own_angle = fill_angle.map(|a| if mirrored { -a } else { a });
+            let turn = (d.y.atan2(d.x).to_degrees() - own_angle.unwrap_or(f64::NAN))
+                .rem_euclid(360.0);
+            let pb = (shape.transform * shape.local_path()).bounding_box();
+            let (s, e) = (shape.transform * start, shape.transform * end);
+            let plain = shape.effects.is_empty()
+                && pb.width() > 1e-9
+                && pb.height() > 1e-9
+                && (e - s).hypot() > 1e-9
+                && !(0.5..=359.5).contains(&turn);
+            if let Fill::Fountain(f) = &mut shape.fill {
+                if f.kind == FountainKind::Linear && f.handles.is_none() && plain {
+                    let place = |p: Point| Fountain::page_to_rel(pb, p);
+                    f.edge_pad = 0.0;
+                    f.set_handles(
+                        pb,
+                        tracedraw_core::style::FountainHandles {
+                            start: place(s),
+                            end: place(e),
+                            skew: place(s + (e - s).turn_90()),
+                        },
+                    );
+                }
+            }
         }
         // A version 15 graded transparency runs between its record's two
         // points: they become the mask's nodes on the page.
@@ -6292,7 +6380,22 @@ impl<'a> Ctx<'a> {
                 let mask = self.group_pattern_transparency(c);
                 match children.len() {
                     0 => {}
-                    1 if mask.is_none() && !hidden => out.extend(children),
+                    1 if mask.is_none() && !hidden => {
+                        // The link table may name the group (the object
+                        // of a drop shadow, #5698): its one object then.
+                        // The object keeps its own identity.
+                        if !self.links.is_empty() {
+                            if let Some(n) = c
+                                .children
+                                .iter()
+                                .find(|k| k.is(b"spnd"))
+                                .and_then(|k| self.reader(self.data(k)).u32())
+                            {
+                                self.spnd_shapes.entry(n).or_insert(children[0].id);
+                            }
+                        }
+                        out.extend(children)
+                    }
                     _ => {
                         if let Some(t) = group_transform {
                             let back = t.inverse();
@@ -6312,6 +6415,10 @@ impl<'a> Ctx<'a> {
                         // `loda`), as objects carry theirs.
                         g.name = self.group_name(c);
                         self.note_static_id(c, g.id);
+                        // A drop shadow of the group names it in the link
+                        // table (#5698): the shadow found no object and
+                        // was left out.
+                        self.note_link_number(c, g.id);
                         out.push(g);
                     }
                 }
@@ -6866,6 +6973,29 @@ impl<'a> Ctx<'a> {
         Some((1.0, Some((grey_mask(f), 2))))
     }
 
+    /// Where a linear fountain fill runs (#5587, a version 15 file): an
+    /// object's argument 12010 holds 24 bytes, a u32 and two u16 (21, 1
+    /// and a number that differs between objects; not understood) and
+    /// two points in the object's own space, the fill's first colour at
+    /// the first and its last at the second. The reporter's logo, 97 by
+    /// 50 mm with a fill at 103 degrees and an edge pad of 45 %, holds a
+    /// run of 8.3 mm at 103.0 degrees that lies 10.6 mm below the middle
+    /// of its box; the screenshot of the program that wrote the file
+    /// shows the colours changing exactly there. Read from the angle and
+    /// the edge pad alone the run lay in the middle.
+    fn read_fill_axis(&mut self, d: &'a [u8], arg: Arg) -> Option<(Point, Point)> {
+        if arg.end.checked_sub(arg.off)? != 24 {
+            return None;
+        }
+        let data = d.get(..arg.end)?;
+        let mut r = self.reader_at(data, arg.off + 8);
+        let start = Point::new(r.coord()?, r.coord()?);
+        let end = Point::new(r.coord()?, r.coord()?);
+        ([start.x, start.y, end.x, end.y].iter().all(|x| x.is_finite())
+            && (end - start).hypot() > 1e-6)
+            .then_some((start, end))
+    }
+
     /// The graded transparency record of a version 15 file (#1257, two
     /// files saved by the program that wrote them, a sky blue to white and
     /// a red to white background): argument 8000 holds a record tagged
@@ -6883,14 +7013,17 @@ impl<'a> Ctx<'a> {
     /// record names such a fill; other records (not seen in version 15)
     /// keep the reading of the opacity argument. Version 13 files hold the
     /// same record (#1257, pages 1 and 2 of the reporter's version 13
-    /// file, a fountain of greys in colour model 9).
+    /// file, a fountain of greys in colour model 9), and version 14 is
+    /// read the same.
     fn read_graded_transparency_v15(
         &mut self,
         d: &'a [u8],
         arg: Arg,
     ) -> Option<(Mask, Option<(Point, Point)>)> {
-        // Seen in versions 13 and 15 alike; no version 14 file seen.
-        if !matches!(self.v, 13 | 15) || arg.end.checked_sub(arg.off)? < 8 + 117 {
+        // Seen in versions 13 and 15 alike; version 14, between them,
+        // is read the same (no version 14 file seen; TraceDraw writes
+        // the record in 13 to 15, #5725).
+        if !(13..=15).contains(&self.v) || arg.end.checked_sub(arg.off)? < 8 + 117 {
             return None;
         }
         let data = d.get(..arg.end)?;
@@ -11376,6 +11509,23 @@ pub(crate) mod tests {
     /// A version 13 file with one square curve (1 inch) filled with
     /// `fild` (id 1) and placed by the file matrix `m` (a, c, e, b, d, f).
     fn fountain_square_v13(fild: Vec<u8>, m: [f64; 6]) -> (Document, ParseReport) {
+        fountain_square_v13_with(fild, m, None)
+    }
+
+    /// [`fountain_square_v13`], the square holding the fill's two points
+    /// `axis` (file units) as its argument 12010.
+    fn fountain_square_v13_with(
+        fild: Vec<u8>,
+        m: [f64; 6],
+        axis: Option<[i32; 4]>,
+    ) -> (Document, ParseReport) {
+        let mut args = Vec::new();
+        if let Some(a) = axis {
+            let mut body = u32s(&[21]);
+            body.extend_from_slice(&u16s(&[1, 0x3939]));
+            body.extend_from_slice(&i32s(&a));
+            args.push((ARG_FILL_AXIS, body));
+        }
         let mut coords = u32s(&[5]);
         coords.extend_from_slice(&i32s(&[0, 0, 254000, 0, 254000, 254000, 0, 254000, 0, 0]));
         coords.extend_from_slice(&[0x08, 0x40, 0x40, 0x40, 0x48]);
@@ -11384,7 +11534,11 @@ pub(crate) mod tests {
             &[
                 chunk(
                     b"loda",
-                    &loda(OBJ_CURVE, &[(ARG_COORDS, coords), (ARG_FILL, u32s(&[1]))]),
+                    &loda(OBJ_CURVE, &{
+                        args.push((ARG_COORDS, coords));
+                        args.push((ARG_FILL, u32s(&[1])));
+                        args
+                    }),
                 ),
                 chunk(b"trfd", &trfd(13, m)),
             ]
@@ -11397,6 +11551,98 @@ pub(crate) mod tests {
         ]
         .concat();
         parse(&riff(b"CDRD", &body), 13)
+    }
+
+    /// #5587: a linear fill runs between the two points its object holds
+    /// for it (argument 12010, the object's own space), not round the
+    /// middle of the object: the edge pad says only how long the run is.
+    /// The reporter's logo showed its colours changing 10.6 mm below the
+    /// middle of the letters; read from the angle and the pad alone they
+    /// changed in the middle. Points that do not agree with the fill's
+    /// angle are left alone.
+    #[test]
+    fn a_linear_fill_runs_between_the_points_its_object_holds() {
+        let fild = || {
+            fountain_fild_v13(
+                1,
+                1,
+                40,
+                90_000_000,
+                50,
+                &[((254, 183, 0), 0), ((255, 255, 255), 100)],
+            )
+        };
+        let plain = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+        // The square is 25.4 mm; the run goes up from 2.54 to 7.62 mm
+        // above its bottom side, on its middle line.
+        let (doc, rep) =
+            fountain_square_v13_with(fild(), plain, Some([127_000, 25_400, 127_000, 76_200]));
+        assert_eq!(rep.shapes, 1, "{:?}", rep.warnings);
+        let Fill::Fountain(f) = &first_shape(&doc).fill else {
+            panic!("a fountain");
+        };
+        let h = f.handles.expect("the run is placed");
+        assert!(h.start.x.abs() < 1e-6 && (h.start.y + 0.8).abs() < 1e-6, "{h:?}");
+        assert!(h.end.x.abs() < 1e-6 && (h.end.y + 0.4).abs() < 1e-6, "{h:?}");
+        assert_eq!(f.edge_pad, 0.0);
+        assert!((f.angle - 90.0).abs() < 1e-6, "{}", f.angle);
+        // Without the points, and with points that run another way than
+        // the fill's angle: the angle and the edge pad place the fill.
+        for axis in [None, Some([25_400, 127_000, 76_200, 127_000])] {
+            let (doc, _) = fountain_square_v13_with(fild(), plain, axis);
+            let Fill::Fountain(f) = &first_shape(&doc).fill else {
+                panic!("a fountain");
+            };
+            assert!(f.handles.is_none(), "{axis:?}");
+            assert!((f.edge_pad - 0.4).abs() < 1e-9, "{axis:?}");
+        }
+        // The points turn with the object, as the angle does: a quarter
+        // turn takes the run to the left of the middle.
+        let turned = [0.0, -1.0, 0.0, 1.0, 0.0, 0.0];
+        let (doc, _) =
+            fountain_square_v13_with(fild(), turned, Some([127_000, 25_400, 127_000, 76_200]));
+        let Fill::Fountain(f) = &first_shape(&doc).fill else {
+            panic!("a fountain");
+        };
+        let h = f.handles.expect("the run is placed");
+        assert!(h.start.y.abs() < 1e-6 && h.end.y.abs() < 1e-6, "{h:?}");
+        assert!((h.start.x.abs() - 0.8).abs() < 1e-6, "{h:?}");
+        assert!((h.end.x.abs() - 0.4).abs() < 1e-6, "{h:?}");
+        // #5723: a mirrored object holds the points as they were before
+        // the mirror and the angle with its sign turned (-90 for a run
+        // going up). The run is placed all the same; read centred, a
+        // bar's thin dark edge covered its lower half.
+        let mirrored = [-1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+        let turned_sign = fountain_fild_v13(
+            1,
+            1,
+            40,
+            -90_000_000,
+            50,
+            &[((254, 183, 0), 0), ((255, 255, 255), 100)],
+        );
+        let (doc, _) = fountain_square_v13_with(
+            turned_sign,
+            mirrored,
+            Some([127_000, 25_400, 127_000, 76_200]),
+        );
+        let Fill::Fountain(f) = &first_shape(&doc).fill else {
+            panic!("a fountain");
+        };
+        let h = f.handles.expect("the run of a mirrored object is placed");
+        assert!(h.start.x.abs() < 1e-6 && (h.start.y + 0.8).abs() < 1e-6, "{h:?}");
+        assert!(h.end.x.abs() < 1e-6 && (h.end.y + 0.4).abs() < 1e-6, "{h:?}");
+        // The angle as it is on a mirrored object does not agree with
+        // points running up: left to the angle and the edge pad.
+        let (doc, _) = fountain_square_v13_with(
+            fild(),
+            mirrored,
+            Some([127_000, 25_400, 127_000, 76_200]),
+        );
+        let Fill::Fountain(f) = &first_shape(&doc).fill else {
+            panic!("a fountain");
+        };
+        assert!(f.handles.is_none());
     }
 
     /// A fountain fill's angle is measured from its object's own x axis:
@@ -14280,6 +14526,86 @@ pub(crate) mod tests {
         let s = shapes[0].shadow.expect("the shadow of the scaled ellipse");
         assert!((s.offset.x - 0.69478).abs() < 1e-9, "{:?}", s.offset);
         assert!((s.offset.y + 0.31429).abs() < 1e-9, "{:?}", s.offset);
+    }
+
+    /// A drop shadow of a group (#5698, the reporter's version 15 file):
+    /// the link table names the group as the shadow's object. Groups were
+    /// not looked up there, so the shadow found no object and was left
+    /// out with a warning.
+    #[test]
+    fn a_drop_shadow_linked_to_a_group_goes_to_the_group() {
+        let v = 15u16;
+        let identity = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+        let ellipse = |x: i32, number: u32| {
+            let mut c = i32s(&[x, -100_000, x + 200_000, 100_000]);
+            c.extend_from_slice(&u32s(&[0]));
+            list(
+                b"obj ",
+                &[
+                    chunk(b"spnd", &u32s(&[number])),
+                    chunk(b"loda", &loda(OBJ_ELLIPSE, &[(ARG_COORDS, c)])),
+                    chunk(b"trfd", &trfd(v, identity)),
+                ]
+                .concat(),
+            )
+        };
+        let mut record = u32s(&[0x514, 111]);
+        record.extend_from_slice(&i32s(&[69_478, -31_429]));
+        record.extend_from_slice(&u32s(&[200, 15, 3]));
+        record.extend_from_slice(&[0; 12]);
+        record.extend_from_slice(&1.0f64.to_le_bytes());
+        record.extend_from_slice(&u32s(&[0]));
+        record.extend_from_slice(&[1, 12, 0, 0, 0]);
+        record.extend_from_slice(&[2, 0, 5, 0, 0, 0, 0, 0, 0, 0, 0, 100]);
+        record.extend_from_slice(&[0; 30]);
+        record.extend_from_slice(&u32s(&[1, 9]));
+        record.extend_from_slice(&[0; 12]);
+        let shadow = list(
+            b"lnkg",
+            &[
+                chunk(b"spnd", &u32s(&[9])),
+                list(
+                    b"lgob",
+                    &chunk(b"loda", &loda(23, &[(3000, record), (100, u32s(&[0x23c5e88]))])),
+                ),
+            ]
+            .concat(),
+        );
+        let group = list(
+            b"grp ",
+            &[
+                chunk(b"spnd", &u32s(&[7])),
+                ellipse(0, 3),
+                ellipse(300_000, 4),
+            ]
+            .concat(),
+        );
+        // The link table: one entry, group 9 linked to object 7.
+        let mut lnkt = u32s(&[52, 1, 12, 20, 52, 0x100, 9, 7]);
+        lnkt.resize(52, 0);
+        // An object of its own stands between the two, so the shadow is
+        // not simply the one of the object before it.
+        let objects = [group, ellipse(900_000, 5), shadow].concat();
+        let body = [
+            chunk(b"mcfg", &mcfg(v, 2_540_000, 2_540_000)),
+            chunk(b"lnkt", &lnkt),
+            list(b"page", &list(b"layr", &objects)),
+        ]
+        .concat();
+        let (doc, rep) = parse(&riff(b"CDRD", &body), v);
+        assert!(rep.warnings.is_empty(), "{:?}", rep.warnings);
+        let shapes = &doc.pages[0].layers[0].shapes;
+        assert_eq!(shapes.len(), 2, "{shapes:?}");
+        let g = shapes
+            .iter()
+            .find(|s| matches!(s.kind, ShapeKind::Group { .. }))
+            .expect("the group");
+        let s = g.shadow.expect("the group's shadow");
+        assert!((s.offset.x - 6.9478).abs() < 1e-9, "{:?}", s.offset);
+        assert!(shapes
+            .iter()
+            .filter(|s| !matches!(s.kind, ShapeKind::Group { .. }))
+            .all(|s| s.shadow.is_none()));
     }
 
     /// Versions 23 and 24 keep a drop shadow as an empty linked group too,

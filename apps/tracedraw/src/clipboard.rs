@@ -116,14 +116,23 @@ fn read_native_paste_once(seq: Option<u32>, mark: Option<Mark>) -> Result<Prepar
         } else {
             Vec::new()
         };
+        // Cells copied in a spreadsheet: their HTML too, for their look
+        // (#5600).
+        let html = text
+            .as_deref()
+            .filter(|t| crate::table_clipboard::spreadsheet_cells(t))
+            .and_then(|_| cb.get().html().ok())
+            .filter(|h| h.to_ascii_lowercase().contains("<table"));
         Ok::<_, String>(ClipboardContent {
             text,
             files,
+            html,
             ..Default::default()
         })
     })
     .ok_or_else(|| "the system clipboard is unavailable".to_string())??;
     content.vector = read_vector();
+    with_mathml(&mut content);
     prepare_paste_content(content, seq, mark, read_native_image)
 }
 
@@ -143,7 +152,7 @@ fn prepare_paste_content(
     // make a table, not the metafile's drawing (#4633: the desktop paste
     // read here took the metafile, so spreadsheet cells never pasted as
     // a table on Windows).
-    let cells = pasted_cells(&content);
+    let cells = pasted_cells(&content) || pasted_math(&content);
     if content.files.is_empty() && !cells {
         if let Some(bytes) = content.vector.take() {
             if let Some(shapes) = parse_vector_shapes(&bytes) {
@@ -226,6 +235,9 @@ pub struct ClipboardContent {
     /// Vector data another drawing program copied: SVG, PDF or EMF bytes
     /// (#2514). Pasted as objects before the picture the same copy holds.
     pub vector: Option<Vec<u8>>,
+    /// The HTML a spreadsheet copies its cells as too, read only when the
+    /// text is cells: the table pasted keeps their look (#5600).
+    pub html: Option<String>,
 }
 
 impl ClipboardContent {
@@ -384,6 +396,7 @@ fn read_system_text_and_files() -> ClipboardContent {
         image: None,
         files,
         vector: None,
+        html: None,
     }
 }
 
@@ -625,13 +638,41 @@ fn read_text_and_files() -> ClipboardContent {
             image: None,
             files,
             vector: None,
+            html: None,
         }
     })
     .map(|mut content| {
         content.vector = read_vector();
+        with_mathml(&mut content);
         content
     })
     .unwrap_or_default()
+}
+
+/// The MathML an equation editor copied, in the content's text, when
+/// pasted equations become formulas (#5573) and the text is not already
+/// an equation (Windows keeps the MathML in a format of its own).
+#[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+fn with_mathml(content: &mut ClipboardContent) {
+    if !crate::math_paste::enabled() || pasted_math(content) {
+        return;
+    }
+    #[cfg(windows)]
+    if let Some(m) = crate::win_clipboard::read_mathml() {
+        content.text = Some(m);
+    }
+    #[cfg(not(windows))]
+    let _ = content;
+}
+
+/// Whether the clipboard's text is an equation that pastes as a formula
+/// (#5573, with the option on): it wins over the picture beside it.
+fn pasted_math(content: &ClipboardContent) -> bool {
+    crate::math_paste::enabled()
+        && content
+            .text
+            .as_deref()
+            .is_some_and(|t| crate::math_paste::formula_source(t).is_some())
 }
 
 /// Vector data on the clipboard, as another drawing program copies it
@@ -1126,6 +1167,15 @@ impl App {
         }
         let area = self.view.visible_page_rect(r);
         let dpi = r.width() as f64 / area.width().max(1e-9) * 25.4;
+        // Options > Edit > "Copy Visible Area takes only the selection"
+        // (#5411): the selected objects' box, at the window's zoom.
+        let area = match self.settings.copy_area_selection {
+            true => self
+                .selection_bounds()
+                .filter(|b| b.width() > 0.0 && b.height() > 0.0 && b.is_finite())
+                .unwrap_or(area),
+            false => area,
+        };
         let [r, g, b, _] = self.desktop_color().to_array();
         let pm = tracedraw_render::render_area_image_on_desk(self.doc(), self.page, area, dpi, Some([r, g, b]))?;
         let mut img = image::RgbaImage::new(pm.width(), pm.height());
@@ -1483,6 +1533,7 @@ impl App {
                     image: None,
                     files: stored.clone(),
                     vector: None,
+                    html: None,
                 },
                 || image,
             );
@@ -1492,6 +1543,7 @@ impl App {
                 image,
                 files: stored.clone(),
                 vector: None,
+                html: None,
             });
         }
         for path in &stored {
@@ -1792,14 +1844,15 @@ impl App {
         // lines each ended make cells too, in their own characters (#4555:
         // Cyrillic cells came in as the metafile's question marks).
         let cells = pasted_cells(&content);
-        if content.files.is_empty() && !cells {
+        let math = pasted_math(&content);
+        if content.files.is_empty() && !cells && !math {
             if let Some(bytes) = content.vector.take() {
                 if self.paste_vector(&bytes) {
                     return;
                 }
             }
         }
-        if content.image.is_none() && content.files.is_empty() && !content.is_svg() {
+        if content.image.is_none() && content.files.is_empty() && !content.is_svg() && !math {
             content.image = take_image();
         }
         self.paste_from_unmarked(content);
@@ -1813,6 +1866,7 @@ impl App {
             image,
             files,
             vector,
+            html,
         } = content;
         self.paste_with(
             None,
@@ -1821,6 +1875,7 @@ impl App {
                 image: None,
                 files,
                 vector,
+                html,
             },
             || image,
         );
@@ -1857,6 +1912,15 @@ impl App {
             }
             return;
         }
+        // An equation an equation editor copied (MathML or the backslash
+        // syntax): a formula object, with the option on (#5573).
+        if pasted_math(&content) {
+            if let Some(src) = content.text.as_deref().and_then(crate::math_paste::formula_source) {
+                if self.paste_formula(src).is_some() {
+                    return;
+                }
+            }
+        }
         // A drawing a CAD program copied as DXF text (Cadcraft, #3544):
         // its objects, not a text of its codes.
         let dxf = content.text.as_deref().filter(|t| is_dxf_text(t));
@@ -1879,8 +1943,19 @@ impl App {
                 self.paste_as_svg(&t);
             }
         } else if let (true, Some(t)) = (cells, content.text.as_deref()) {
-            let rows = crate::table_clipboard::parse_tsv(t);
-            self.paste_rows_as_table(&rows);
+            // With the cells' look when the copy holds it (#5600).
+            let styled = content
+                .html
+                .as_deref()
+                .and_then(crate::html_table::parse)
+                .filter(|h| h.rows.len() == crate::table_clipboard::parse_tsv(t).len());
+            match styled {
+                Some(h) => self.paste_table(h.to_table()),
+                None => {
+                    let rows = crate::table_clipboard::parse_tsv(t);
+                    self.paste_rows_as_table(&rows);
+                }
+            }
         } else if let Some(img) = content.image {
             self.paste_as_bitmap(img);
         } else if let Some(t) = content.text {
@@ -2427,6 +2502,37 @@ mod tests {
         assert!(img.pixels().any(|p| p.0[3] == 255 && p.0[0] < 20), "the rectangle shows");
         app.canvas_rect = egui::Rect::NOTHING;
         assert!(app.visible_area_image().is_none());
+    }
+
+    /// #5411: with its option on and objects selected, Copy Visible Area
+    /// takes the selection's box only, at the window's zoom.
+    #[test]
+    fn the_visible_area_can_take_only_the_selection() {
+        use tracedraw_core::document::ShapeKind;
+        let mut app = App::headless();
+        app.canvas_rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 300.0));
+        let page = app.page_rect();
+        app.view.fit(page, app.canvas_rect);
+        let small = tracedraw_core::geometry::Rect::new(
+            page.x0,
+            page.y0,
+            page.x0 + page.width() / 4.0,
+            page.y0 + page.height() / 4.0,
+        );
+        let id = app
+            .new_shape(ShapeKind::Rect {
+                rect: small,
+                radius: 0.0,
+                corners: None,
+            })
+            .expect("a layer");
+        app.select(vec![id]);
+        let whole = app.visible_area_image().expect("a picture").dimensions();
+        app.settings.copy_area_selection = true;
+        let part = app.visible_area_image().expect("a picture").dimensions();
+        assert!(part.0 < whole.0 / 2 && part.1 < whole.1 / 2, "{part:?} {whole:?}");
+        app.select(Vec::new());
+        assert_eq!(app.visible_area_image().expect("a picture").dimensions(), whole);
     }
 
     /// Copy Visible Area keeps the colour round the page (#4027): a dark
