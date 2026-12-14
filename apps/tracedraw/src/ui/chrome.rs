@@ -240,10 +240,13 @@ fn placed_with<'a>(
             return window.current_pos(r.center());
         }
     }
-    if opened && center_dialogs(ctx) {
-        window.current_pos(ctx.content_rect().center())
-    } else {
-        window
+    // Opened in the middle; with Center dialogs off, where it was left
+    // once it has a place of its own (the first time in the middle too).
+    let left_at = ctx.memory(|m| m.area_rect(id)).filter(|r| r.is_finite());
+    match left_at {
+        _ if !opened => window,
+        Some(r) if !center_dialogs(ctx) => window.current_pos(r.center()),
+        _ => window.current_pos(ctx.content_rect().center()),
     }
 }
 
@@ -447,6 +450,21 @@ impl Window {
         self
     }
 
+    /// The place and size the resizable window of `salt` (see
+    /// [`Window::id_salt`]) had last frame, when it has been shown.
+    pub fn salted_rect(ctx: &Context, salt: &'static str) -> Option<Rect> {
+        let id = egui::Id::new(("chrome_dialog_salt", salt));
+        ctx.memory(|m| m.area_rect(id)).filter(|r| r.is_finite())
+    }
+
+    /// Puts the resizable window of `salt` at `rect` next frame, after
+    /// which the user sizes it again as before: a window that fits its
+    /// body once it has been laid out.
+    pub fn set_salted_rect(ctx: &Context, salt: &'static str, rect: Rect) {
+        let id = egui::Id::new(("chrome_dialog_salt", salt));
+        ctx.data_mut(|d| d.insert_temp(id.with("chrome_restore"), rect));
+    }
+
     /// Draw the window with `add` as its body. Returns what `add` returned.
     pub fn show<R>(self, ctx: &Context, add: impl FnOnce(&mut Ui) -> R) -> Option<R> {
         if self.resize.is_some() {
@@ -604,6 +622,7 @@ impl Window {
             // Restored: this frame puts it back, the next ones size it
             // again as the user likes.
             ctx.data_mut(|d| d.remove::<Rect>(restore_key));
+            ctx.data_mut(|d| d.insert_temp(self.id.with("chrome_put_back"), r));
             window = window.resizable(false).fixed_rect(r);
         } else {
             window = placed(
@@ -615,6 +634,13 @@ impl Window {
                 ctx,
                 self.id,
             );
+            // The frame after it was put back keeps it there, whether
+            // dialogs open in the middle or where they were left.
+            let put_back = self.id.with("chrome_put_back");
+            if let Some(r) = ctx.data(|d| d.get_temp::<Rect>(put_back)) {
+                ctx.data_mut(|d| d.remove::<Rect>(put_back));
+                window = window.current_pos(r.center());
+            }
         }
         window.show(ctx, |ui| {
             ui.spacing_mut().item_spacing.y = 6.0;
@@ -777,7 +803,7 @@ pub fn set_center_dialogs(ctx: &Context, on: bool) {
 
 /// Dialogs open in the middle and stay there (the default).
 pub fn center_dialogs(ctx: &Context) -> bool {
-    ctx.data(|d| d.get_temp(center_id())).unwrap_or(true)
+    ctx.data(|d| d.get_temp(center_id())).unwrap_or(false)
 }
 
 fn close_request_id() -> egui::Id {
@@ -1549,6 +1575,7 @@ mod tests {
     #[test]
     fn dialogs_open_centred_and_move_by_their_title_bar() {
         let ctx = crate::theme::ui_context();
+        set_center_dialogs(&ctx, true);
         let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1200.0, 800.0));
         let run = |ctx: &Context, events: Vec<egui::Event>, show: bool| -> Option<Rect> {
             let input = egui::RawInput {

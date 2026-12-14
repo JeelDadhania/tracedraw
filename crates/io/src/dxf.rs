@@ -981,9 +981,12 @@ fn parse_at_most(text: &str, ids: &mut IdSource, max_objects: usize) -> Result<I
     // Header: units and extents.
     let mut unit = 1.0;
     let mut ext: Option<(Point, Point)> = None;
+    let mut limits: Option<(Point, Point)> = None;
     if let Some(h) = section("HEADER") {
         let mut var = String::new();
         let (mut min, mut max) = (Point::ZERO, Point::ZERO);
+        let (mut lmin, mut lmax) = (Point::ZERO, Point::ZERO);
+        let (mut have_lmin, mut have_lmax) = (false, false);
         let (mut have_min, mut have_max) = (false, false);
         for p in h {
             if p.code == 9 {
@@ -1017,7 +1020,24 @@ fn parse_at_most(text: &str, ids: &mut IdSource, max_objects: usize) -> Result<I
                 } else if p.code == 20 {
                     max.y = p.value.trim().parse().unwrap_or(0.0);
                 }
+            } else if var == "$LIMMIN" {
+                if p.code == 10 {
+                    lmin.x = p.value.trim().parse().unwrap_or(0.0);
+                    have_lmin = true;
+                } else if p.code == 20 {
+                    lmin.y = p.value.trim().parse().unwrap_or(0.0);
+                }
+            } else if var == "$LIMMAX" {
+                if p.code == 10 {
+                    lmax.x = p.value.trim().parse().unwrap_or(0.0);
+                    have_lmax = true;
+                } else if p.code == 20 {
+                    lmax.y = p.value.trim().parse().unwrap_or(0.0);
+                }
             }
+        }
+        if have_lmin && have_lmax && lmax.x > lmin.x && lmax.y > lmin.y && lmax.x - lmin.x < 1e7 {
+            limits = Some((lmin, lmax));
         }
         if have_min && have_max && max.x > min.x && max.y > min.y && max.x - min.x < 1e7 {
             ext = Some((min, max));
@@ -1096,14 +1116,26 @@ fn parse_at_most(text: &str, ids: &mut IdSource, max_objects: usize) -> Result<I
             Point::new(bounds.x1, bounds.y1),
         ),
     };
-    let margin = 5.0;
+    // Limits the same as the extents (a page written out whole, as
+    // TraceDraw writes one) are the page itself: no margin around it, so
+    // a drawing exported and opened again keeps its page and its place
+    // on it; it came back 10 mm larger with everything 5 mm in.
+    let close = |a: f64, b: f64| (a - b).abs() <= 1e-6 * a.abs().max(b.abs()).max(1.0);
+    let page_itself = match (ext, limits) {
+        (Some((a, b)), Some((c, d))) => {
+            close(a.x, c.x) && close(a.y, c.y) && close(b.x, d.x) && close(b.y, d.y)
+        }
+        _ => false,
+    };
+    let margin = if page_itself { 0.0 } else { 5.0 };
     let shift = Affine::translate((-min.x + margin, -min.y + margin));
     for s in shapes.iter_mut() {
         s.transform = shift * s.transform;
     }
+    let least = if page_itself { 0.0 } else { 10.0 };
     let size = Size::new(
-        (max.x - min.x + 2.0 * margin).max(10.0),
-        (max.y - min.y + 2.0 * margin).max(10.0),
+        (max.x - min.x + 2.0 * margin).max(least),
+        (max.y - min.y + 2.0 * margin).max(least),
     );
     Ok(Imported {
         shapes,
@@ -1371,6 +1403,13 @@ impl Writer<'_> {
             }
             PathEl::LineTo(p) => cur.push(p),
             PathEl::ClosePath => {
+                // A closed polyline joins its last vertex to its first:
+                // a last vertex back on the first (an ellipse's last
+                // curve ends there) made a zero-length closing segment
+                // (#6291).
+                if cur.len() > 2 && cur.first().zip(cur.last()).is_some_and(|(a, b)| (*a - *b).hypot() < 1e-9) {
+                    cur.pop();
+                }
                 closed = true;
                 flush(&mut cur, true, &mut out);
                 closed = false;
@@ -1424,8 +1463,9 @@ impl Writer<'_> {
         self.pair(210, "0");
         self.pair(220, "0");
         self.pair(230, "1");
-        // Planar; a closed subpath's ends meet at its first node.
-        self.pair(70, "8");
+        // Planar, and closed when the subpath is: its ends meet at its
+        // first node, and a reader takes it for a closed vector (#6291).
+        self.pair(70, if sub.closed { "9" } else { "8" });
         self.pair(71, "3");
         self.pair(72, &(3 * n + 5).to_string());
         self.pair(73, &(3 * n + 1).to_string());
@@ -2671,6 +2711,10 @@ mod tests {
             ShapeKind::Text { spans, .. } => assert_eq!(spans[0].text, "Hi there"),
             other => panic!("{other:?}"),
         }
+        // The page and the places on it come back as they were: the
+        // limits written are the page, with no margin added around it.
+        assert_eq!(back.size, Size::new(100.0, 50.0));
+        assert!((hb.x0 - 10.0).abs() < 1e-3 && (hb.y0 - 10.0).abs() < 1e-3, "{hb:?}");
     }
 
     /// #4807: with Text as curves the letters go out as filled curves, no
@@ -2799,6 +2843,42 @@ mod tests {
             (bb.width() - want.width()).abs() < 0.05 && (bb.height() - want.height()).abs() < 0.05,
             "{bb:?} {want:?}"
         );
+    }
+
+    /// #6291: a closed outline goes out as a closed vector in every
+    /// curve mode, the closed flag set, and reads back closed; as lines,
+    /// an ellipse has no last vertex doubled on its first.
+    #[test]
+    fn closed_outlines_export_closed_in_every_curve_mode() {
+        let mut doc = Document::new("t", Size::new(100.0, 100.0));
+        let mut ids = doc.ids().clone();
+        let mut s = Shape::new(
+            ids.shape(),
+            ShapeKind::Ellipse {
+                rect: Rect::new(10.0, 10.0, 60.0, 40.0),
+                arc: None,
+            },
+        );
+        s.fill = Fill::None;
+        s.stroke = Some(Stroke::new(Color::BLACK, 0.5));
+        doc.pages[0].layers[0].shapes = vec![s];
+        doc.set_ids(ids);
+        for curves in [DxfCurves::Arcs, DxfCurves::Splines, DxfCurves::Lines] {
+            let out = page_to_dxf_with(&doc, 0, &DxfOptions { curves, ..Default::default() });
+            let back = parse(&out, &mut IdSource::default()).expect("reparse");
+            assert_eq!(back.shapes.len(), 1, "{curves:?}");
+            assert!(
+                matches!(back.shapes[0].kind, ShapeKind::Path { closed: true, .. }),
+                "{curves:?}: {:?}",
+                back.shapes[0].kind
+            );
+        }
+        let e = doc.pages[0].layers[0].shapes[0].page_path();
+        let polys = DxfWriterProbe::polylines(&e, 0.05);
+        assert_eq!(polys.len(), 1);
+        let (pts, closed) = &polys[0];
+        assert!(*closed);
+        assert!((pts[0] - pts[pts.len() - 1]).hypot() > 1e-6, "last vertex doubled on the first");
     }
 
     struct DxfWriterProbe;

@@ -132,6 +132,7 @@ pub mod shelf_docker;
 pub mod simple;
 pub mod sizes;
 pub mod slider;
+pub(crate) mod stars_show;
 pub mod status;
 pub mod help_strip;
 pub mod straighten_dialog;
@@ -188,6 +189,7 @@ pub mod frame_gen_docker;
 pub mod mockup_docker;
 pub mod shape3d_docker;
 pub mod vector_mosaic_docker;
+pub mod thanks;
 pub mod welcome;
 pub mod window_bars;
 pub mod windows;
@@ -398,6 +400,9 @@ fn set_window_title(ctx: &egui::Context, title: String) {
 }
 
 pub fn root(app: &mut App, ui: &mut Ui) {
+    // The thank-you for the stars on GitHub, replayed from Help > About,
+    // takes this frame's keys and clicks while it plays.
+    stars_show::begin(ui.ctx());
     let steps = app.step_merge_start();
     // The Color Eyedropper's sample of the window's pixels (#3040).
     app.screen_sample_frame(ui.ctx());
@@ -421,10 +426,15 @@ pub fn root(app: &mut App, ui: &mut Ui) {
     detached::show(app, &ctx);
     // Sample from Screen: a cover over everything takes the next click.
     app.screen_pick_cover(&ctx);
+    if stars_show::show(&ctx) {
+        app.open_url(env!("CARGO_PKG_REPOSITORY"));
+    }
     // An import that asked a question first goes where it was placed.
     app.finish_waiting_import_placement();
     // The next of several files picked with File > Import (#2695).
     app.advance_import_queue();
+    // The next file dropped while an import was asking (#5883).
+    app.advance_drop_queue();
     keynav::end_frame(ui.ctx());
     tab_focus::end(ui.ctx());
     // The steps a number field made one after another are one undo step.
@@ -1287,7 +1297,7 @@ pub(crate) fn drawing_window(app: &mut App, ui: &mut Ui, full: egui::Rect) {
         // (point units) pan while the wheel's notches zoom. Off at first.
         let pixel_pans = app.settings.wheel_zooms && app.settings.smooth_scroll_pans;
         let mut pixel_pan = egui::Vec2::ZERO;
-        let (scroll, notches, any_notches, zoom_delta, mods) = ui.input(|i| {
+        let (scroll, notches, any_notches, zoom_delta, mods, fingers) = ui.input(|i| {
             // Wheel notches this frame (the smoothed delta is spread
             // over several frames, so the zoom steps come from the
             // raw events).
@@ -1349,6 +1359,7 @@ pub(crate) fn drawing_window(app: &mut App, ui: &mut Ui, full: egui::Rect) {
                 any_notches,
                 i.zoom_delta(),
                 i.modifiers,
+                i.multi_touch().is_some(),
             )
         });
         let hover = response.hover_pos().or_else(|| {
@@ -1379,11 +1390,16 @@ pub(crate) fn drawing_window(app: &mut App, ui: &mut Ui, full: egui::Rect) {
             };
             let anchor = if app.settings.wheel_zoom_centers && zoom_delta == 1.0 && wheel_zooms {
                 let center = canvas_rect.center();
-                if notches != 0.0 && h != center {
-                    app.view.pan(center - h);
+                // Where the pointer is, a pointer the last notch sent to
+                // the middle and the system has not moved yet included
+                // (#5839).
+                let at = crate::view_motion::pointer_after_warp(h, &mut app.wheel_warp);
+                if notches != 0.0 && at != center {
+                    app.view.pan(center - at);
                     if !crate::files::WEB {
                         ui.ctx()
                             .send_viewport_cmd(egui::ViewportCommand::CursorPosition(center));
+                        app.wheel_warp = Some((h, center));
                     }
                 }
                 center
@@ -1408,6 +1424,24 @@ pub(crate) fn drawing_window(app: &mut App, ui: &mut Ui, full: egui::Rect) {
                     .ctx()
                     .data(|d| d.get_temp::<bool>(pan_id))
                     .unwrap_or(false);
+            // Ctrl+wheel turned in notches (a mouse wheel): egui makes it
+            // a zoom of its own size, spread over a few frames, and one
+            // notch at a 1 % step zoomed from 38 % to 214 %. A notch
+            // zooms by Zoom per wheel notch, as a plain notch does
+            // (#5855); a pinch and a touchpad's fine steps keep egui's
+            // even zoom.
+            let notch_id = egui::Id::new("ctrl_wheel_notched");
+            if (mods.ctrl || mods.command) && wheel_points != egui::Vec2::ZERO {
+                ui.ctx()
+                    .data_mut(|d| d.insert_temp(notch_id, wheel_notched));
+            }
+            let ctrl_notches = zoom_delta != 1.0
+                && !pinched
+                && !fingers
+                && ui
+                    .ctx()
+                    .data(|d| d.get_temp::<bool>(notch_id))
+                    .unwrap_or(false);
             if pixel_pan != egui::Vec2::ZERO && zoom_delta == 1.0 {
                 app.view.pan(pixel_pan);
             } else if ctrl_pans {
@@ -1418,7 +1452,21 @@ pub(crate) fn drawing_window(app: &mut App, ui: &mut Ui, full: egui::Rect) {
                         wheel_points
                     });
                 }
+            } else if ctrl_notches {
+                if notches != 0.0 {
+                    if app.settings.smooth_zoom && !app.settings.light_zoom {
+                        let now = ui.input(|i| i.time);
+                        app.zoom_glide.set_eased(app.settings.eased_zoom);
+                        app.zoom_glide.add(notches, step, anchor, now, &app.view);
+                    } else {
+                        app.zoom_glide.stop();
+                        app.view.zoom_at(anchor, zoom_factor);
+                    }
+                }
             } else if zoom_delta != 1.0 {
+                if pinched || fingers {
+                    app.zoom_glide.stop();
+                }
                 app.view.zoom_at(h, zoom_delta);
             } else if app.settings.wheel_zooms {
                 // Alt+wheel scrolls up and down, Shift+wheel sideways (the
@@ -1708,14 +1756,22 @@ pub(crate) fn view_navigator(app: &mut App, ui: &mut Ui, corner: egui::Rect, can
         return;
     }
     // Thumbnail of the whole drawing, the page and whatever lies around
-    // it on the desktop (#2053), rendered once per opening.
+    // it on the desktop (#2053), rendered once per opening. In the
+    // Multipage View every page shown, where it sits: it showed the
+    // current page only, so no other page could be reached (#6158).
     let page_rect = app.page_rect();
+    let shown = if app.shows_other_pages() {
+        app.shown_pages()
+    } else {
+        Vec::new()
+    };
     let page = app
         .doc()
         .content_bounds(app.page)
         .ok()
         .flatten()
         .map_or(page_rect, |b| b.union(page_rect));
+    let page = shown.iter().fold(page, |a, (_, r)| a.union(*r));
     // Fit it in a 220 px square without changing its aspect.
     let max_side = 220.0_f32;
     let ratio = (page.height() / page.width().max(1e-6)) as f32;
@@ -1726,7 +1782,12 @@ pub(crate) fn view_navigator(app: &mut App, ui: &mut Ui, corner: egui::Rect, can
     };
     if app.navigator_tex.is_none() {
         let dpi = thumb_w as f64 / page.width() * 25.4;
-        if let Some(pm) = tracedraw_render::render_area_image(app.doc(), app.page, page, dpi) {
+        let picture = if shown.is_empty() {
+            tracedraw_render::render_area_image(app.doc(), app.page, page, dpi)
+        } else {
+            navigator_pages(app, &shown, page, dpi)
+        };
+        if let Some(pm) = picture {
             let (w, h) = (pm.width() as usize, pm.height() as usize);
             let mut rgba = Vec::with_capacity(w * h * 4);
             for px in pm.pixels() {
@@ -1787,7 +1848,12 @@ pub(crate) fn view_navigator(app: &mut App, ui: &mut Ui, corner: egui::Rect, can
                 let (rect, _) =
                     ui.allocate_exact_size(egui::vec2(thumb_w, thumb_h), Sense::hover());
                 let pt = ui.painter();
-                pt.rect_filled(rect, 0.0, egui::Color32::WHITE);
+                let ground = if shown.is_empty() {
+                    egui::Color32::WHITE
+                } else {
+                    Tokens::panel()
+                };
+                pt.rect_filled(rect, 0.0, ground);
                 if let Some(tex) = &app.navigator_tex {
                     pt.image(
                         tex.id(),
@@ -1804,17 +1870,18 @@ pub(crate) fn view_navigator(app: &mut App, ui: &mut Ui, corner: egui::Rect, can
                         rect.max.y - (y - page.y0) as f32 * sy,
                     )
                 };
-                // The page's edge, so the desktop around it can be told.
-                let pr = egui::Rect::from_two_pos(
-                    to_thumb(page_rect.x0, page_rect.y1),
-                    to_thumb(page_rect.x1, page_rect.y0),
-                );
-                pt.rect_stroke(
-                    pr,
-                    0.0,
-                    egui::Stroke::new(1.0, Tokens::text_dim()),
-                    egui::StrokeKind::Inside,
-                );
+                // The page's edge, so the desktop around it can be told;
+                // every page's in the Multipage View.
+                let edges = std::iter::once(page_rect).chain(shown.iter().map(|(_, r)| *r));
+                for r in edges {
+                    let pr = egui::Rect::from_two_pos(to_thumb(r.x0, r.y1), to_thumb(r.x1, r.y0));
+                    pt.rect_stroke(
+                        pr,
+                        0.0,
+                        egui::Stroke::new(1.0, Tokens::text_dim()),
+                        egui::StrokeKind::Inside,
+                    );
+                }
                 // Visible area as a rectangle on the thumbnail.
                 let vis = app.view.visible_page_rect(canvas);
                 let vr =
@@ -1873,6 +1940,40 @@ pub(crate) fn view_navigator(app: &mut App, ui: &mut Ui, corner: egui::Rect, can
         app.navigator_pinned = false;
         ui.ctx().request_repaint();
     }
+}
+
+/// The Navigator's picture in the Multipage View: each page shown drawn
+/// where it sits in `area` (the current page's coordinates), at `dpi`,
+/// on nothing between the pages (#6158).
+fn navigator_pages(
+    app: &App,
+    shown: &[(tracedraw_core::PageId, tracedraw_core::geometry::Rect)],
+    area: tracedraw_core::geometry::Rect,
+    dpi: f64,
+) -> Option<tiny_skia::Pixmap> {
+    let zoom = dpi / 25.4;
+    let w = (area.width() * zoom).round().clamp(1.0, 4096.0) as u32;
+    let h = (area.height() * zoom).round().clamp(1.0, 4096.0) as u32;
+    let mut pm = tiny_skia::Pixmap::new(w, h)?;
+    let doc = app.doc();
+    for (id, r) in shown {
+        // The page's own coordinates: its paper from 0, 0.
+        let own = tracedraw_core::geometry::Rect::new(0.0, 0.0, r.width(), r.height());
+        let Some(one) = tracedraw_render::render_area_image(doc, *id, own, dpi) else {
+            continue;
+        };
+        let x = ((r.x0 - area.x0) * zoom).round() as i32;
+        let y = ((area.y1 - r.y1) * zoom).round() as i32;
+        pm.draw_pixmap(
+            x,
+            y,
+            one.as_ref(),
+            &tiny_skia::PixmapPaint::default(),
+            tiny_skia::Transform::identity(),
+            None,
+        );
+    }
+    Some(pm)
 }
 
 /// View > Navigator's command: its key held shows the Navigator.
@@ -2485,6 +2586,7 @@ mod tests {
         use crate::touch_bars::BarCommand;
         let ctx = crate::theme::ui_context();
         let mut app = App::headless();
+        app.settings.treat_all_filled = true;
         app.settings.autocorrect.enabled = false;
         app.show_welcome = false;
         let a = app
@@ -2671,6 +2773,7 @@ mod tests {
     fn a_finger_holds_shift_from_the_keys_on_the_drawing_to_add_to_the_selection() {
         let ctx = crate::theme::ui_context();
         let mut app = App::headless();
+        app.settings.treat_all_filled = true;
         app.settings.autocorrect.enabled = false;
         app.show_welcome = false;
         let a = app
@@ -2893,6 +2996,8 @@ mod tests {
     fn ctrl_from_the_keys_on_the_drawing_keeps_the_pen_to_the_constrain_angle() {
         let ctx = crate::theme::ui_context();
         let mut app = App::headless();
+        // Ctrl chosen as the constrain key (Options > Tools; Shift at first, #5655).
+        app.settings.curves.constrain_key = crate::prefs::ConstrainKey::Ctrl;
         app.settings.autocorrect.enabled = false;
         app.show_welcome = false;
         app.set_workspace(crate::app::Workspace::Touch);
@@ -3661,6 +3766,48 @@ mod tests {
         egui::Popup::close_all(&ctx);
         key(&ctx, &mut app, Key::Escape, Modifiers::NONE);
         assert!(app.selection.is_empty());
+    }
+
+    /// A picture imported is one undo step, Import: Ctrl+Z takes it away
+    /// at once and Ctrl+Shift+Z brings it back (#5882: its link to the
+    /// file was a step of its own, so the first Ctrl+Z seemed to do
+    /// nothing).
+    #[test]
+    fn a_picture_imported_goes_and_comes_back_with_one_key_each() {
+        use egui::{Key, Modifiers};
+        let ctx = crate::theme::ui_context();
+        let mut app = mixed_app();
+        app.settings.formats.import_link_pictures = true;
+        app.show_welcome = false;
+        frame(&ctx, &mut app);
+        let dir = std::env::temp_dir().join("td-import-undo-5882");
+        std::fs::create_dir_all(&dir).expect("dir");
+        let png = dir.join("picture.png");
+        image::RgbaImage::from_pixel(40, 30, image::Rgba([200, 30, 30, 255]))
+            .save(&png)
+            .expect("png");
+        let n0 = shape_count(&app);
+        app.import_picked_many(vec![png]);
+        frame(&ctx, &mut app);
+        let at = app.canvas_rect.center();
+        click(&ctx, &mut app, at, egui::PointerButton::Primary);
+        assert_eq!(shape_count(&app), n0 + 1, "placed");
+        let id = app.selection[0];
+        assert!(app.bitmap_link(id).is_some(), "linked to its file");
+        assert_eq!(app.engine.undo_label(), Some("Import"));
+        key(&ctx, &mut app, Key::Z, Modifiers::COMMAND);
+        assert_eq!(shape_count(&app), n0, "one Ctrl+Z takes it away");
+        assert_eq!(app.engine.redo_label(), Some("Import"));
+        key(
+            &ctx,
+            &mut app,
+            Key::Z,
+            Modifiers::COMMAND | Modifiers::SHIFT,
+        );
+        assert_eq!(shape_count(&app), n0 + 1, "one Ctrl+Shift+Z brings it back");
+        assert!(app.bitmap_link(id).is_some(), "with its link");
+        assert_eq!(app.engine.redo_label(), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The browser reports its dark mode as the system theme: the

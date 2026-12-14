@@ -67,19 +67,33 @@ pub(crate) fn mirror_centred_stops(f: &mut tracedraw_core::Fountain) {
 /// the fill turns with the object (#1257); ours is an angle on the page.
 /// Turn `f` by `sign` times the angle the object's matrix `t` turns its x
 /// axis by (1 reading, -1 writing). The matrix's stretch and skew leave
-/// the angle as it is, as does a mirror (only where the x axis goes
-/// counts). A matrix that does not turn the x axis changes nothing.
+/// the angle as it is. From version 16 (`mirrors`) a mirror (a matrix
+/// turning the y axis the other way round from the x axis) turns the
+/// fill the other way: a fill running up an object flipped upside down
+/// runs down the page, as the program that saved the version 22 file of
+/// #6055 draws it; saved again with the angle on the page it ran the
+/// other way there. In the version 13 file of #1257 a mirror leaves the
+/// angle as it is (only where the x axis goes counts). A matrix that
+/// neither turns nor mirrors changes nothing.
 pub(crate) fn turn_fountain(
     f: &mut tracedraw_core::Fountain,
     t: tracedraw_core::Affine,
     sign: f64,
+    mirrors: bool,
 ) {
-    let [a, b, ..] = t.as_coeffs();
-    let unturned = a > 0.0 && b.abs() <= 1e-12 * a;
+    let [a, b, c, d, ..] = t.as_coeffs();
+    let mirrored = mirrors && a * d - b * c < 0.0;
+    let unturned = a > 0.0 && b.abs() <= 1e-12 * a && !mirrored;
     if !(a.is_finite() && b.is_finite()) || unturned || a.hypot(b) < 1e-12 {
         return;
     }
-    let turned = f.angle + sign * b.atan2(a).to_degrees();
+    let turn = b.atan2(a).to_degrees();
+    // Reading, the page's angle is turn - own; writing, own is turn - page.
+    let turned = if mirrored {
+        turn - f.angle
+    } else {
+        f.angle + sign * turn
+    };
     if !turned.is_finite() {
         return;
     }
@@ -323,8 +337,23 @@ pub fn open_bytes_keeping(
         return wl::open_bytes(bytes, title).map(|(d, r)| (d, r, RawTable::default()));
     }
     let container = container::detect(bytes)?;
+    // Gigabytes of picture streams with less memory free stop here, with
+    // why, rather than run the machine out of memory (#5865).
+    container::room_for_streams(
+        bytes,
+        &container,
+        parse::FREE_RAM.load(std::sync::atomic::Ordering::Relaxed),
+    )?;
     let riff = Arc::new(container::riff_stream(bytes, &container)?);
     let externals = container::external_streams(bytes, &container);
+    // Spot colours of libraries the style strings name in full (#5893).
+    let mut named_spots = Default::default();
+    if container.version.0 >= 16 {
+        spot::named_library_colours(&riff, &mut named_spots);
+        for e in &externals {
+            spot::named_library_colours(e, &mut named_spots);
+        }
+    }
     let root = riff::parse_with_externals(&riff, externals, container.version.0)?;
     let cmyk_profile = container::cmyk_profile(bytes, &container);
     // Blends TraceDraw saved as groups open live again (#986).
@@ -361,14 +390,28 @@ pub fn open_bytes_keeping(
         container::previews_show_spreads(bytes, &container),
     );
     doc_report.0.title = title.to_string();
-    doc_report.0.palette = container::document_palette(bytes, &container)
+    let named_inks = spot::name_library_inks(&mut doc_report.0, &named_spots);
+    if !named_inks.is_empty() {
+        let left = doc_report.0.inks.len() - named_inks.len();
+        doc_report
+            .1
+            .warnings
+            .retain(|w| !w.ends_with("the file names them by number only"));
+        if left > 0 {
+            doc_report.1.warn(format!(
+                "{left} spot colour(s) from colour libraries: the file names them by number only"
+            ));
+        }
+    }
+    let palette = container::document_palette(bytes, &container);
+    doc_report.0.palette = palette
         .into_iter()
-        .map(|(_, c)| c)
+        .map(|(name, c)| spot::palette_ink(&mut doc_report.0, &name, c))
         .collect();
     // Spot library colours take what the file's page preview shows; a
     // version 3 file's thumbnail (`imhd`, a `.bmp` of the drawing) serves
     // the same way.
-    if !doc_report.0.inks.is_empty() {
+    if !doc_report.0.inks.is_empty() && named_inks.len() < doc_report.0.inks.len() {
         let thumbnail = || {
             let mut found = None;
             root.root.walk(&mut |c, _| {
@@ -398,7 +441,7 @@ pub fn open_bytes_keeping(
             container::page_preview(bytes, &container).or_else(disp)
         };
         if let Some(preview) = preview {
-            let n = spot::colours_from_preview(&mut doc_report.0, &preview);
+            let n = spot::colours_from_preview_except(&mut doc_report.0, &preview, &named_inks);
             if n > 0 {
                 doc_report.1.warn(format!(
                     "{n} spot colour(s) take their look from the file's preview"

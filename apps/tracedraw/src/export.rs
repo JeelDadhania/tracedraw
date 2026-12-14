@@ -740,6 +740,12 @@ fn page_file(
                         .ok_or("render failed")?;
                     let bytes = if ext == "jpg" {
                         tracedraw_io::cmyk_bitmap::cmyk_jpeg(w, h, &ink, st.quality, st.dpi, icc)
+                    } else if ext == "tif" && st.transparent {
+                        // A see-through CMYK TIFF keeps its alpha (#6132):
+                        // the paper was written as no ink, opaque.
+                        let inks = with_alpha(doc, pid, st, (w, h), &ink)
+                            .ok_or("render failed")?;
+                        encode_tiff((w, h), &inks, TiffPixels::CmykA, st.dpi, st.tiff_compression, icc).ok()
                     } else {
                         // One TIFF writer for every mode, compressed or
                         // not, a BigTIFF past 4 GB (#4802, #5011).
@@ -762,7 +768,7 @@ fn page_file(
                             p.size.height,
                             st.render_dpi() / 25.4,
                         );
-                        let clear = tracedraw_render::render_page(
+                        let clear = tracedraw_render::render_page_ss(
                             doc,
                             pid,
                             &tracedraw_render::RenderOptions {
@@ -772,16 +778,18 @@ fn page_file(
                                 anti_alias: st.anti_alias,
                                 ..tracedraw_render::RenderOptions::default()
                             },
+                            tracedraw_render::export_supersample(),
                         )
                         .ok_or("render failed")?;
                         let bytes = encode_gray_alpha(&clear, st.tiff())?;
                         return Ok(record_dpi(bytes, ext, st.dpi));
                     }
-                    let pm = tracedraw_render::render_page_export_image_aa(
+                    let pm = tracedraw_render::render_page_export_image_ss(
                         doc,
                         pid,
                         st.render_dpi(),
                         st.anti_alias,
+                        tracedraw_render::export_supersample(),
                     )
                     .ok_or("render failed")?;
                     let bytes =
@@ -820,11 +828,14 @@ fn page_file(
             if fit.0.max(fit.1) > max_side(ext) || pixels > tracedraw_render::MAX_PIXELS {
                 return Err(too_large(fit.0, fit.1));
             }
-            let mut pm = tracedraw_render::render_page_export_image_aa(
+            // Supersampled when Options ask (#5925).
+            let k = tracedraw_render::export_supersample();
+            let mut pm = tracedraw_render::render_page_export_image_ss(
                 doc,
                 pid,
                 st.render_dpi(),
                 st.anti_alias,
+                k,
             )
             .ok_or("render failed")?;
             if st.transparent && keeps_alpha(ext) {
@@ -835,7 +846,7 @@ fn page_file(
                     p.size.height,
                     st.render_dpi() / 25.4,
                 );
-                pm = tracedraw_render::render_page(
+                pm = tracedraw_render::render_page_ss(
                     doc,
                     pid,
                     &tracedraw_render::RenderOptions {
@@ -847,6 +858,7 @@ fn page_file(
                         anti_alias: st.anti_alias,
                         ..tracedraw_render::RenderOptions::default()
                     },
+                    k,
                 )
                 .ok_or("render failed")?;
             }
@@ -1607,6 +1619,8 @@ enum TiffPixels {
     Rgba,
     /// Ink coverages, 0 = no ink.
     Cmyk,
+    /// Ink coverages and an alpha: a see-through CMYK TIFF (#6132).
+    CmykA,
 }
 
 impl TiffPixels {
@@ -1616,6 +1630,7 @@ impl TiffPixels {
             TiffPixels::GrayA => 2,
             TiffPixels::Rgb => 3,
             TiffPixels::Rgba | TiffPixels::Cmyk => 4,
+            TiffPixels::CmykA => 5,
         }
     }
 }
@@ -1690,9 +1705,15 @@ fn encode_tiff(
             }
             // InkSet 1: cyan, magenta, yellow and black.
             TiffPixels::Cmyk => tag(&mut image, tiff::tags::Tag::Unknown(332), &[1])?,
+            TiffPixels::CmykA => {
+                tag(&mut image, tiff::tags::Tag::Unknown(332), &[1])?;
+                tag(&mut image, tiff::tags::Tag::ExtraSamples, &[2])?
+            }
             _ => {}
         }
-        if let (TiffPixels::Cmyk, Some(icc)) = (kind, icc.filter(|i| !i.is_empty())) {
+        if let (TiffPixels::Cmyk | TiffPixels::CmykA, Some(icc)) =
+            (kind, icc.filter(|i| !i.is_empty()))
+        {
             image
                 .encoder()
                 .write_tag(tiff::tags::Tag::IccProfile, icc)
@@ -1733,8 +1754,53 @@ fn encode_tiff(
         TiffPixels::Rgb => go!(colortype::RGB8),
         TiffPixels::Rgba => go!(colortype::RGBA8),
         TiffPixels::Cmyk => go!(colortype::CMYK8),
+        TiffPixels::CmykA => go!(colortype::CMYKA8),
     }?;
     Ok(file.into_inner())
+}
+
+/// The inks of page `pid` (`ink`, 4 bytes a pixel, as [`cmyk_pixels`]
+/// gives them, the paper no ink) with an alpha: what the page covers,
+/// drawn on nothing. Each pixel's inks are its own, not thinned by how
+/// much of it is covered (unassociated alpha), as a see-through TIFF
+/// keeps them (#6132). None when the two pictures are not the same size.
+fn with_alpha(
+    doc: &Document,
+    pid: tracedraw_core::PageId,
+    st: &ExportState,
+    (w, h): (u32, u32),
+    ink: &[u8],
+) -> Option<Vec<u8>> {
+    let p = doc.page(pid).ok()?;
+    let (cw, ch, view) =
+        tracedraw_render::ViewTransform::whole_page(p.size.width, p.size.height, st.render_dpi() / 25.4);
+    if (cw, ch) != (w, h) {
+        return None;
+    }
+    let clear = tracedraw_render::render_page(
+        doc,
+        pid,
+        &tracedraw_render::RenderOptions {
+            width: w,
+            height: h,
+            view,
+            anti_alias: st.anti_alias,
+            ..tracedraw_render::RenderOptions::default()
+        },
+    )?;
+    let mut out = Vec::with_capacity(w as usize * h as usize * 5);
+    for (px, c) in ink.chunks_exact(4).zip(clear.pixels()) {
+        let a = c.alpha();
+        for &v in px {
+            out.push(if a == 0 {
+                0
+            } else {
+                (u32::from(v) * 255 / u32::from(a)).min(255) as u8
+            });
+        }
+        out.push(a);
+    }
+    Some(out)
 }
 
 /// Fit the page into a square icon, preserving its proportions. Draw into
@@ -1917,47 +1983,123 @@ pub fn estimated_size(app: &App, st: &ExportState, preview: &tiny_skia::Pixmap) 
                 * pages,
         ),
         "png" | "jpg" | "bmp" | "tif" | "webp" | "gif" | "psd" | "jxl" => {
-            let enc = if ext == "psd" { "tif" } else { ext };
-            let (w, h) = (preview.width(), preview.height());
-            let bytes = match st.color_mode_for(ext) {
-                ExportColorMode::Rgb => {
-                    encode_raster_with(preview, enc, st.quality, st.webp_lossless, st.tiff()).ok()?
-                }
-                mode @ (ExportColorMode::Gray
-                | ExportColorMode::Paletted
-                | ExportColorMode::BlackWhite)
-                    if ext == "png" =>
-                {
-                    encode_png_in_mode(preview, mode)?
-                }
-                ExportColorMode::Gray => encode_gray(preview, ext, st.quality, st.tiff()).ok()?,
-                ExportColorMode::Paletted | ExportColorMode::BlackWhite => {
-                    encode_raster_with(preview, enc, st.quality, st.webp_lossless, st.tiff()).ok()?
-                }
-                ExportColorMode::Cmyk if ext == "jpg" => tracedraw_io::cmyk_bitmap::cmyk_jpeg(
-                    w,
-                    h,
-                    &ink_pixels(preview),
-                    st.quality,
-                    st.dpi,
-                    None,
-                )?,
-                ExportColorMode::Cmyk if st.tiff_compression != 0 => {
-                    encode_tiff((w, h), &ink_pixels(preview), TiffPixels::Cmyk, st.dpi, st.tiff_compression, None)
-                        .ok()?
-                }
-                ExportColorMode::Cmyk => {
-                    tracedraw_io::cmyk_bitmap::cmyk_tiff(w, h, &ink_pixels(preview), st.dpi, None)?
-                }
-            }
-            .len() as f64;
             let dpi = st.render_dpi();
             let full = (bounds.width() / 25.4 * dpi) * (bounds.height() / 25.4 * dpi);
-            let shown = (preview.width() as f64 * preview.height() as f64).max(1.0);
-            Some((bytes * full / shown * pages as f64) as usize)
+            let area = |pm: &tiny_skia::Pixmap| (pm.width() as f64 * pm.height() as f64).max(1.0);
+            // Rows of the picture drawn at its own resolution, encoded:
+            // a compressed picture does not grow with its pixel count, so
+            // the preview scaled by the pixel count gave three or four
+            // times the real size (#6152: about 1 MB shown for a 94 KB
+            // PNG, taken for a loss of quality).
+            let one = match sampled_raster_bytes(app, st, ext) {
+                Some(b) => b,
+                None => raster_bytes(st, ext, preview)? * full / area(preview),
+            };
+            Some((one * pages as f64) as usize)
         }
         _ => None,
     }
+}
+
+/// About the bytes the export of `st` as `ext` takes, from bands of
+/// rows across its first page drawn at the export's resolution and
+/// encoded as the export is, scaled to all its rows; `None` for a
+/// picture too wide to sample.
+fn sampled_raster_bytes(app: &App, st: &ExportState, ext: &str) -> Option<f64> {
+    /// The pixels drawn for the estimate, all bands together.
+    const SAMPLE: u64 = 1 << 20;
+    const BANDS: u32 = 8;
+    let (doc, _) = export_document(app, st);
+    let page = doc.pages.first()?;
+    let (w, h, view) = tracedraw_render::ViewTransform::whole_page(
+        page.size.width,
+        page.size.height,
+        st.render_dpi() / 25.4,
+    );
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let whole = u64::from(w) * u64::from(h);
+    let rows = (SAMPLE / u64::from(BANDS) / u64::from(w)).min(u64::from(h)) as u32;
+    if whole > SAMPLE && rows < 8 {
+        return None;
+    }
+    let opts = tracedraw_render::RenderOptions {
+        width: w,
+        height: h,
+        view,
+        anti_alias: st.anti_alias,
+        ..Default::default()
+    };
+    let band = |y0: u32, n: u32| -> Option<tiny_skia::Pixmap> {
+        let objects = tracedraw_render::render_page_rows(&doc, page.id, &opts, y0, y0 + n)?;
+        if st.transparent && keeps_alpha(ext) {
+            return Some(objects);
+        }
+        let mut pm = tiny_skia::Pixmap::new(w, n)?;
+        pm.fill(tiny_skia::Color::WHITE);
+        pm.draw_pixmap(
+            0,
+            0,
+            objects.as_ref(),
+            &Default::default(),
+            tiny_skia::Transform::identity(),
+            None,
+        );
+        Some(pm)
+    };
+    if whole <= SAMPLE {
+        return raster_bytes(st, ext, &band(0, h)?);
+    }
+    // What a file holds whatever its pixels (its header).
+    let empty = raster_bytes(st, ext, &tiny_skia::Pixmap::new(8, 8)?)?;
+    let mut bytes = 0.0;
+    for i in 0..BANDS {
+        let y0 = ((u64::from(h - rows) * u64::from(i)) / u64::from(BANDS - 1)) as u32;
+        bytes += (raster_bytes(st, ext, &band(y0, rows)?)? - empty).max(0.0);
+    }
+    Some(empty + bytes * f64::from(h) / f64::from(rows * BANDS))
+}
+
+/// The bytes picture `pm` takes in format `ext` with the colour mode,
+/// quality and compression of `st`.
+fn raster_bytes(st: &ExportState, ext: &str, pm: &tiny_skia::Pixmap) -> Option<f64> {
+    let preview = pm;
+    let enc = if ext == "psd" { "tif" } else { ext };
+    let (w, h) = (preview.width(), preview.height());
+    let bytes = match st.color_mode_for(ext) {
+        ExportColorMode::Rgb => {
+            encode_raster_with(preview, enc, st.quality, st.webp_lossless, st.tiff()).ok()?
+        }
+        mode @ (ExportColorMode::Gray
+        | ExportColorMode::Paletted
+        | ExportColorMode::BlackWhite)
+            if ext == "png" =>
+        {
+            encode_png_in_mode(preview, mode)?
+        }
+        ExportColorMode::Gray => encode_gray(preview, ext, st.quality, st.tiff()).ok()?,
+        ExportColorMode::Paletted | ExportColorMode::BlackWhite => {
+            encode_raster_with(preview, enc, st.quality, st.webp_lossless, st.tiff()).ok()?
+        }
+        ExportColorMode::Cmyk if ext == "jpg" => tracedraw_io::cmyk_bitmap::cmyk_jpeg(
+            w,
+            h,
+            &ink_pixels(preview),
+            st.quality,
+            st.dpi,
+            None,
+        )?,
+        ExportColorMode::Cmyk if st.tiff_compression != 0 => {
+            encode_tiff((w, h), &ink_pixels(preview), TiffPixels::Cmyk, st.dpi, st.tiff_compression, None)
+                .ok()?
+        }
+        ExportColorMode::Cmyk => {
+            tracedraw_io::cmyk_bitmap::cmyk_tiff(w, h, &ink_pixels(preview), st.dpi, None)?
+        }
+    }
+    .len();
+    Some(bytes as f64)
 }
 
 /// A byte count for people: "820 KB", "1.4 MB".
@@ -2333,8 +2475,11 @@ fn print_doc(app: &mut App, st: &PrintState, mut doc: Document) -> Result<String
                         postscript_level(out, st.ps_level).into_bytes()
                     });
                 let msg = trf("status.printing_to", &[("name", &printer)]);
-                let progress = app.print_progress.clone();
-                progress.clear();
+                // Each print counts its own sheets: a print sent while
+                // another is on its way to another printer does not
+                // mix its count with that one's (#6114).
+                let progress = std::sync::Arc::new(crate::printers::PrintProgress::default());
+                app.print_progress = progress.clone();
                 app.start_print_job(move || {
                     let r = print_on(
                         &printer, &name, &doc, copies, collate, &stem, bitmap_dpi, &progress,
@@ -3612,9 +3757,9 @@ pub fn plate_page(
 ) -> tracedraw_core::document::Page {
     use tracedraw_core::{Color, Fill};
     let mut p = page.clone();
-    let coverage = move |c: Color| -> Color {
+    let ink_of = move |c: Color| -> f32 {
         if matches!(c, Color::Registration) {
-            return Color::Gray { v: 0.0 };
+            return 1.0;
         }
         let v = match (plate, c) {
             (Plate::Spot(id), Color::Spot { ink, tint, .. }) if ink == id => tint,
@@ -3624,12 +3769,12 @@ pub fn plate_page(
                 _ => 0.0,
             },
         };
-        Color::Gray {
-            v: 1.0 - v.clamp(0.0, 1.0),
-        }
+        v.clamp(0.0, 1.0)
     };
+    let coverage = move |c: Color| -> Color { Color::Gray { v: 1.0 - ink_of(c) } };
     for layer in p.layers.iter_mut() {
         for s in layer.shapes.iter_mut() {
+            drop_overprints_without_ink(s, &|c| ink_of(c) > 0.0);
             // Fills the separations cannot split show as their average
             // colour.
             if matches!(
@@ -3647,6 +3792,77 @@ pub fn plate_page(
         }
     }
     p
+}
+
+/// A fill or outline marked to overprint that puts no ink on the plate
+/// (`has_ink` false for each of its colours) leaves the plate as it is
+/// beneath it (#6325): it is taken off the plate's copy, where before it
+/// printed as paper and knocked out the inks under it.
+fn drop_overprints_without_ink(
+    s: &mut tracedraw_core::Shape,
+    has_ink: &dyn Fn(tracedraw_core::Color) -> bool,
+) {
+    use tracedraw_core::Fill;
+    let inked = |f: &Fill| -> bool {
+        match f {
+            Fill::None => false,
+            Fill::Solid(c) => has_ink(*c),
+            Fill::Fountain(g) => g.stops.iter().any(|st| has_ink(st.color)),
+            // Fills whose colours are not all in view keep printing.
+            _ => true,
+        }
+    };
+    if s.overprint_fill && !inked(&s.fill) {
+        // Characters that say not to overprint keep the object's fill.
+        let kept = s.fill.clone();
+        if let ShapeKind::Text { spans, .. } = &mut s.kind {
+            for sp in spans.iter_mut() {
+                if sp.fill.is_none() && sp.overprint_fill == Some(false) {
+                    sp.fill = Some(kept.clone());
+                }
+            }
+        }
+        s.fill = Fill::None;
+    }
+    if s.overprint_outline && s.stroke.as_ref().is_some_and(|st| !has_ink(st.color)) {
+        let kept = s.stroke.take();
+        if let ShapeKind::Text { spans, .. } = &mut s.kind {
+            for sp in spans.iter_mut() {
+                if sp.outline.is_none() && sp.overprint_outline == Some(false) {
+                    sp.outline = kept.clone();
+                }
+            }
+        }
+    }
+    let (op_fill, op_outline) = (s.overprint_fill, s.overprint_outline);
+    match &mut s.kind {
+        ShapeKind::Group { children } => children
+            .iter_mut()
+            .for_each(|c| drop_overprints_without_ink(c, has_ink)),
+        ShapeKind::ClipFrame { frame, contents } => {
+            drop_overprints_without_ink(frame, has_ink);
+            contents
+                .iter_mut()
+                .for_each(|c| drop_overprints_without_ink(c, has_ink));
+        }
+        ShapeKind::Text { spans, .. } => {
+            for sp in spans.iter_mut() {
+                if sp.overprint_fill.unwrap_or(op_fill)
+                    && sp.fill.as_ref().is_some_and(|f| !inked(f))
+                {
+                    sp.fill = Some(Fill::None);
+                }
+                if sp.overprint_outline.unwrap_or(op_outline)
+                    && sp.outline.as_ref().is_some_and(|st| !has_ink(st.color))
+                {
+                    if let Some(st) = &mut sp.outline {
+                        st.width = 0.0;
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 /// A page as printed with only some inks (#571): process colours keep
@@ -3700,6 +3916,11 @@ pub fn inks_page(
                     s.fill = Fill::Solid(c);
                 }
             }
+            drop_overprints_without_ink(s, &|c| match keep(c) {
+                Color::Spot { tint, .. } => tint > 0.0,
+                Color::Cmyk { c, m, y, k } => c + m + y + k > 0.0,
+                _ => false,
+            });
             map_colors(s, &keep);
             crate::picture_plates::swap_pictures(s, &|pic| {
                 crate::picture_plates::inks_picture(pic, process, &spot_colors)
@@ -6423,6 +6644,36 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// #6152: the size shown for a PNG or JPEG export is close to the
+    /// file's: it was the preview's bytes times the pixel count, three or
+    /// four times too much (about 1 MB shown for a 94 KB PNG), and the
+    /// small file was taken for a loss of quality. The file has the
+    /// resolution asked for.
+    #[test]
+    fn a_bitmap_exports_size_is_estimated_near_the_files() {
+        let mut app = App::headless();
+        app.new_shape(ShapeKind::Ellipse {
+            rect: Rect::new(10.0, 10.0, 100.0, 60.0),
+            arc: None,
+        });
+        for format in [2, 3] {
+            let st = ExportState {
+                format,
+                dpi: 300.0,
+                ..ExportState::default()
+            };
+            let (_, ext) = EXPORT_FORMATS[format];
+            let (doc, _) = export_document(&app, &st);
+            let file = page_file(&doc, 0, ext, &st, None).expect("a file");
+            let img = image::load_from_memory(&file).expect("a picture");
+            assert_eq!((img.width(), img.height()), (2481, 3508), "A4 at 300 dpi");
+            let pm = preview(&app, &st, 200).expect("preview");
+            let est = estimated_size(&app, &st, &pm).expect("estimate") as f64;
+            let real = file.len() as f64;
+            assert!((est / real - 1.0).abs() < 0.25, "{ext}: {est} for {real}");
+        }
+    }
+
     #[test]
     fn the_export_preview_shows_the_page_and_estimates_the_size() {
         let mut app = App::headless();
@@ -8760,6 +9011,41 @@ mod tests {
         out
     }
 
+    /// An object marked to overprint leaves the plates its colour has no
+    /// ink on as they are beneath it (#6325): a yellow square overprinting
+    /// a cyan one is not a hole of paper on the cyan plate, while an
+    /// object that doesn't overprint still knocks out.
+    #[test]
+    fn overprinting_objects_leave_the_plates_without_their_ink_alone() {
+        use tracedraw_core::{Color, Fill};
+        let cmyk = |c, m, y, k| Color::Cmyk { c, m, y, k };
+        let mut doc =
+            tracedraw_core::Document::new("Print", tracedraw_core::Size::new(100.0, 100.0));
+        let under = square(&mut doc, cmyk(1.0, 0.0, 0.0, 0.0));
+        let mut over = square(&mut doc, cmyk(0.0, 0.0, 1.0, 0.0));
+        over.overprint_fill = true;
+        over.overprint_outline = true;
+        over.stroke = Some(tracedraw_core::Stroke::new(cmyk(0.0, 0.0, 1.0, 0.0), 1.0));
+        let mut knock = square(&mut doc, cmyk(0.0, 0.0, 1.0, 0.0));
+        knock.stroke = None;
+        doc.pages[0].layers[0].shapes.extend([under, over, knock]);
+        let page = &doc.pages[0];
+        let cyan = super::plate_page(page, super::Plate::Process(0));
+        let shapes = &cyan.layers[0].shapes;
+        assert_eq!(shapes[0].fill, Fill::Solid(Color::Gray { v: 0.0 }));
+        assert_eq!(shapes[1].fill, Fill::None, "the overprint leaves the cyan beneath");
+        assert!(shapes[1].stroke.is_none());
+        assert_eq!(shapes[2].fill, Fill::Solid(Color::Gray { v: 1.0 }), "knocks out");
+        let yellow = super::plate_page(page, super::Plate::Process(2));
+        assert_eq!(yellow.layers[0].shapes[1].fill, Fill::Solid(Color::Gray { v: 0.0 }));
+        assert!(yellow.layers[0].shapes[1].stroke.is_some());
+        // The same with only the cyan ink shown in colour.
+        let only = super::inks_page(page, [true, false, false, false], &[], &doc.inks);
+        assert_eq!(only.layers[0].shapes[1].fill, Fill::None);
+        assert!(only.layers[0].shapes[1].stroke.is_none());
+        assert_ne!(only.layers[0].shapes[2].fill, Fill::None);
+    }
+
     /// A drawing for the print options: one 100 mm page, the app on it.
     fn print_app(build: &dyn Fn(&mut tracedraw_core::Document)) -> crate::app::App {
         let mut doc =
@@ -9275,6 +9561,25 @@ mod scratch_191 {
         assert_eq!(px[(7 * 10 + 2) * 2 + 1], 255, "the square is opaque");
         // Red's own grey, not red over white.
         assert!(px[(7 * 10 + 2) * 2] < 200, "{}", px[(7 * 10 + 2) * 2]);
+        // #6132: CMYK with transparency keeps its alpha too, the paper
+        // clear and the square's inks its own.
+        let st = super::ExportState {
+            dpi: 25.4,
+            transparent: true,
+            tiff_compression: 1,
+            color_mode: 1,
+            ..Default::default()
+        };
+        let (_, color, res, (w, h), px) = read(&super::page_file(&doc, 0, "tif", &st, None).expect("tif"));
+        assert_eq!(color, tiff::ColorType::CMYKA(8));
+        assert!((res - 25.4).abs() < 0.01);
+        assert_eq!((w, h), (10, 10));
+        let at = |x: usize, y: usize| &px[(y * 10 + x) * 5..(y * 10 + x) * 5 + 5];
+        assert_eq!(at(8, 1)[4], 0, "paper is clear");
+        // Red: magenta and yellow, no cyan, opaque.
+        let red = at(2, 7);
+        assert_eq!(red[4], 255, "the square is opaque");
+        assert!(red[0] < 20 && red[1] > 200 && red[2] > 200, "{red:?}");
     }
 
     /// #5011: the strips of a large grey page come out grey, with alpha

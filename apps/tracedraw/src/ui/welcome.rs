@@ -28,6 +28,24 @@ pub(crate) const HISTORY_LEN: usize = 10;
 /// version being built.
 pub(crate) const RELEASES: &[Release] = &[
     Release {
+        version: "0.60.2",
+        date: "2026-12-13",
+        title: "welcome.news.v0_60_2_title",
+        body: "welcome.news.v0_60_2_body",
+    },
+    Release {
+        version: "0.60.1",
+        date: "2026-12-11",
+        title: "welcome.news.v0_60_1_title",
+        body: "welcome.news.v0_60_1_body",
+    },
+    Release {
+        version: "0.60.0",
+        date: "2026-12-10",
+        title: "welcome.news.v0_60_0_title",
+        body: "welcome.news.v0_60_0_body",
+    },
+    Release {
         version: "0.59.0",
         date: "2026-12-06",
         title: "welcome.news.v0_59_0_title",
@@ -68,24 +86,6 @@ pub(crate) const RELEASES: &[Release] = &[
         date: "2026-12-01",
         title: "welcome.news.v0_55_0_title",
         body: "welcome.news.v0_55_0_body",
-    },
-    Release {
-        version: "0.54.1",
-        date: "2026-11-30",
-        title: "welcome.news.v0_54_1_title",
-        body: "welcome.news.v0_54_1_body",
-    },
-    Release {
-        version: "0.54.0",
-        date: "2026-11-30",
-        title: "welcome.news.v0_54_0_title",
-        body: "welcome.news.v0_54_0_body",
-    },
-    Release {
-        version: "0.53.0",
-        date: "2026-11-26",
-        title: "welcome.news.v0_53_0_title",
-        body: "welcome.news.v0_53_0_body",
     },
 ];
 
@@ -293,6 +293,7 @@ fn start_buttons(app: &mut App, ui: &mut Ui) {
             .color(Tokens::text_dim())
             .size(11.0),
     );
+    crate::ui::thanks::welcome_card(app, ui);
 }
 
 /// The recent documents heading, list and Clear button; the list scrolls

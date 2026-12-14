@@ -24,7 +24,7 @@
 //! its crop path, other clip frames a group of the frame outline and
 //! the contents. Rectangles of versions 15 to 20
 //! are written as the curve they draw; from version 21 as rectangles
-//! with their corners (#1238).
+//! with their corners, skewed ones too (#1238).
 
 use crate::parse::{
     ARG_CLIP_CONTENTS, ARG_COORDS, ARG_FILL, ARG_GUIDE_LINE, ARG_NAME, ARG_OPACITY, ARG_OUTLINE,
@@ -152,7 +152,7 @@ pub fn document_to_cdr_version_with(doc: &Document, version: u16, previews: &Pre
     w.shadow_pictures = previews.shadows.iter().map(|p| (p.shape, p)).collect();
     w.painted_bitmaps = Some(&previews.painted_bitmaps);
     w.faces = &previews.fonts;
-    w.tech = fonts::face_tech(&previews.fonts);
+    w.tech = fonts::face_tech(&previews.fonts, previews.embed_fonts);
     w.embed_fonts = previews.embed_fonts;
     w.paragraph_frames = previews.paragraph_frames;
     let mut tree = w.document(doc);
@@ -634,14 +634,35 @@ impl Buf {
     }
 }
 
+/// A rectangle as version 21 and later files keep it (#1238).
+struct RectV15 {
+    /// The rectangle the record holds: on the page without the
+    /// transform's scale, or the rectangle's own for a skewed one.
+    rect: Rect,
+    /// The size of each corner in `rect`'s units (top left, top right,
+    /// bottom right, bottom left, as [`Corners`] keeps them).
+    radii: [f64; 4],
+    /// The corners' kind: 0 round, 1 scalloped, 2 chamfered.
+    kind: u32,
+    /// The transform the object takes: turns, mirrors and moves, and for
+    /// a skewed rectangle its whole transform.
+    place: Affine,
+    /// The scale of the rectangle's two axes the record names (1 and 1
+    /// when `place` scales nothing).
+    scale: (f64, f64),
+}
+
 /// A rectangle as version 21 and later files keep it (#1238): the
-/// rectangle on the page without the transform's scale (`rect`), the
-/// size of each corner there in millimetres (top left, top right, bottom
-/// right, bottom left, as [`Corners`] keeps them), the corners' kind
-/// (0 round, 1 scalloped, 2 chamfered) and the transform left (turns,
-/// mirrors and moves). `None` for what the record cannot hold: bowed
-/// edges, a skew, or a stretch of a rectangle with corners.
-fn rect_v15(s: &Shape) -> Option<(Rect, [f64; 4], u32, Affine)> {
+/// rectangle on the page without the transform's scale, with the size of
+/// each corner there in millimetres and the transform left (turns,
+/// mirrors and moves). A skewed rectangle keeps its own rectangle and
+/// whole transform, and the record names the scale of its axes, as the
+/// files of the program that reads them hold a skewed rectangle with
+/// corners: the scale along its first axis, and the area's over it
+/// along the other. `None` for what the record cannot hold: bowed edges,
+/// a stretch of a rectangle with corners, and skewed corners that keep
+/// their size.
+fn rect_v15(s: &Shape) -> Option<RectV15> {
     let ShapeKind::Rect {
         rect,
         radius,
@@ -656,9 +677,6 @@ fn rect_v15(s: &Shape) -> Option<(Rect, [f64; 4], u32, Affine)> {
     if !(sx > 1e-9 && sy > 1e-9 && sx.is_finite() && sy.is_finite()) {
         return None;
     }
-    if (a * c + b * d).abs() > 1e-9 * sx * sy {
-        return None;
-    }
     let (local, kind, fixed) = match corners {
         None => ([*radius; 4], tracedraw_core::CornerKind::Round, false),
         Some(k) if k.has_bulge() => return None,
@@ -666,44 +684,83 @@ fn rect_v15(s: &Shape) -> Option<(Rect, [f64; 4], u32, Affine)> {
     };
     let local = local.map(|r| if r.is_finite() { r.max(0.0) } else { 0.0 });
     let any = local.iter().any(|r| *r > 1e-9);
+    let kind = match kind {
+        tracedraw_core::CornerKind::Round => 0,
+        tracedraw_core::CornerKind::Scallop => 1,
+        tracedraw_core::CornerKind::Chamfer => 2,
+    };
+    // Equal corners stop at half the shorter side, as drawn; a corner
+    // past it beside smaller ones (#1757) is drawn with its neighbours'
+    // room, which the record cannot say.
+    let fit = |radii: [f64; 4], half: f64| -> Option<[f64; 4]> {
+        let uniform = radii.iter().all(|r| (r - radii[0]).abs() <= 1e-9 * half.max(1.0));
+        if !uniform && radii.iter().any(|r| *r > half * (1.0 + 1e-9)) {
+            return None;
+        }
+        Some(radii.map(|r| r.min(half)))
+    };
+    if (a * c + b * d).abs() > 1e-9 * sx * sy {
+        // Skewed: the corners skew with the rectangle, as they do in the
+        // files that hold one (#1238). Corners that keep their size on
+        // the page draw round under the skew, which the record cannot say.
+        if any && fixed {
+            return None;
+        }
+        let sy = (a * d - b * c).abs() / sx;
+        if !(sy > 1e-9 && sy.is_finite()) {
+            return None;
+        }
+        let rect = rect.abs();
+        let half = rect_corner_half(rect, (sx, sy));
+        let radii = fit(local, half)?;
+        return Some(RectV15 {
+            rect,
+            radii,
+            kind,
+            place: t,
+            scale: (sx, sy),
+        });
+    }
     // Corners keep their shape only under an even scale.
     if any && (sx - sy).abs() > 1e-9 * sx.max(sy) {
         return None;
     }
     let page = Rect::new(rect.x0 * sx, rect.y0 * sy, rect.x1 * sx, rect.y1 * sy);
     let half = page.width().abs().min(page.height().abs()) / 2.0;
-    let radii = local.map(|r| if fixed { r } else { r * sx });
-    // Equal corners stop at half the shorter side, as drawn; a corner
-    // past it beside smaller ones (#1757) is drawn with its neighbours'
-    // room, which the record cannot say.
-    let uniform = radii.iter().all(|r| (r - radii[0]).abs() <= 1e-9 * half.max(1.0));
-    if !uniform && radii.iter().any(|r| *r > half * (1.0 + 1e-9)) {
-        return None;
-    }
-    let radii = radii.map(|r| r.min(half));
-    let kind = match kind {
-        tracedraw_core::CornerKind::Round => 0,
-        tracedraw_core::CornerKind::Scallop => 1,
-        tracedraw_core::CornerKind::Chamfer => 2,
-    };
-    Some((page, radii, kind, t * Affine::scale_non_uniform(1.0 / sx, 1.0 / sy)))
+    let radii = fit(local.map(|r| if fixed { r } else { r * sx }), half)?;
+    Some(RectV15 {
+        rect: page,
+        radii,
+        kind,
+        place: t * Affine::scale_non_uniform(1.0 / sx, 1.0 / sy),
+        scale: (1.0, 1.0),
+    })
+}
+
+/// Half the shorter side of `rect` as drawn under the scale of its axes,
+/// in the rectangle's own units (which the transform scales by the
+/// smaller of the two): what a corner's size in a version 15 and later
+/// record is a share of, as the reader takes it (#5101).
+fn rect_corner_half(rect: Rect, (sx, sy): (f64, f64)) -> f64 {
+    (rect.width().abs() * sx).min(rect.height().abs() * sy) / 2.0 / sx.min(sy)
 }
 
 /// The coordinates record of a version 21 and later rectangle drawn from
 /// its top left corner down, 128 bytes as the files of versions 21, 22
 /// and 26 hold it (#1238): the width and the (negative) height as
-/// doubles in coordinate units, two scales of 1, four bytes of flags and
-/// a 32-bit field (both 0 here, as a version 22 file of a plain
-/// rectangle has them), then for each corner its size as a share of half
-/// the shorter side, its kind and three 32-bit fields (0), the last
-/// corner without the last two. The corners run from the right end of
-/// the top edge round to the left end, the rectangle's first corner
-/// last (as the reader's `file_corners` takes them).
-fn rect_v15_record(rect: Rect, radii: [f64; 4], kind: u32) -> Vec<u8> {
+/// doubles in coordinate units, the scale of the rectangle's two axes
+/// (1 and 1 but for a skewed one), four bytes of flags and a 32-bit
+/// field (both 0 here, as a version 22 file of a plain rectangle has
+/// them), then for each corner its size as a share of half the shorter
+/// side as drawn, its kind and three 32-bit fields (0), the last corner
+/// without the last two. The corners run from the right end of the top
+/// edge round to the left end, the rectangle's first corner last (as the
+/// reader's `file_corners` takes them).
+fn rect_v15_record(r: &RectV15) -> Vec<u8> {
     use tracedraw_core::document::Corners;
-    let w = rect.width();
-    let h = rect.height();
-    let half = w.abs().min(h.abs()) / 2.0;
+    let w = r.rect.width();
+    let h = r.rect.height();
+    let half = rect_corner_half(r.rect, r.scale);
     // Drawn down from the top left corner: the file's first corner (its
     // right and bottom with a positive size) is the top right one.
     let order = [
@@ -713,11 +770,14 @@ fn rect_v15_record(rect: Rect, radii: [f64; 4], kind: u32) -> Vec<u8> {
         Corners::TOP_LEFT,
     ];
     let mut c = Buf::default();
-    c.f64(w * UNITS_PER_MM).f64(-h * UNITS_PER_MM).f64(1.0).f64(1.0);
+    c.f64(w * UNITS_PER_MM)
+        .f64(-h * UNITS_PER_MM)
+        .f64(r.scale.0)
+        .f64(r.scale.1);
     c.zeros(4).u32(0);
     for (i, at) in order.into_iter().enumerate() {
-        let share = if half > 1e-12 { (radii[at] / half).clamp(0.0, 1.0) } else { 0.0 };
-        c.f64(share).u32(kind).u32(0);
+        let share = if half > 1e-12 { (r.radii[at] / half).clamp(0.0, 1.0) } else { 0.0 };
+        c.f64(share).u32(r.kind).u32(0);
         if i < 3 {
             c.u32(0).u32(0);
         }
@@ -1793,10 +1853,14 @@ fn page_background_args(v: Ver, c: Color) -> Vec<(u32, Vec<u8>)> {
     ]
 }
 
-/// A colour as style strings write it.
+/// A colour as style strings write it. A spot ink goes out as its
+/// process tint, as the colour records write it, and the registration
+/// colour as 100% of each process ink: both used to fall through to RGB,
+/// so a spot colour opened as an RGB colour (#5893).
 fn colour_spec(c: Color) -> String {
     const NO_ID: &str = "00000000-0000-0000-0000-000000000000";
-    match c {
+    match c.process() {
+        Color::Registration => format!("CMYK,USER,100,100,100,100,100,{NO_ID}"),
         Color::Cmyk { c, m, y, k } => {
             let pct = |x: f32| (x.clamp(0.0, 1.0) * 100.0).round() as u8;
             format!(
@@ -2047,6 +2111,13 @@ fn linear_handles_as_pad(f: &mut tracedraw_core::Fountain, page_box: Rect) {
 
 /// `fild`: a fill record. See `docs/cdr-format.md` for both layouts.
 fn fild(v: Ver, id: u32, fill: &Fill) -> Vec<u8> {
+    fild_framed(v, id, fill, None)
+}
+
+/// [`fild`]; `frame` (version 16+, a linear fountain with colours that are
+/// not all opaque) is the fill's run in the object's box as the block
+/// after its colours holds it (see [`fountain_alpha_block`]).
+fn fild_framed(v: Ver, id: u32, fill: &Fill, frame: Option<[f64; 8]>) -> Vec<u8> {
     let fill = match fill {
         Fill::Fountain(f) => {
             // Repeats, mirror, inversion and the shaped kind have no field
@@ -2133,17 +2204,25 @@ fn fild(v: Ver, id: u32, fill: &Fill) -> Vec<u8> {
                     .zeros(5)
                     .u16((s.pos.clamp(0.0, 1.0) * 100.0).round() as u16);
             }
-            inner.zeros(8);
-            if late {
-                // The fill's place and size relative to the object.
-                inner.f64(0.0).f64(0.0).f64(1.0).f64(1.0);
+            // A fountain with clear colours (#5852): the colours end the
+            // body's first part, the block of their alphas follows it.
+            let alpha_frame = frame.filter(|_| late && has_clear_stops(f));
+            if alpha_frame.is_none() {
+                inner.zeros(8);
+                if late {
+                    // The fill's place and size relative to the object.
+                    inner.f64(0.0).f64(0.0).f64(1.0).f64(1.0);
+                }
             }
             let inner = inner.done();
             body.u16(2)
                 .u32(SINCE_13)
                 .u32(inner.len() as u32)
-                .bytes(&inner)
-                .zeros(8);
+                .bytes(&inner);
+            if let Some(frame) = alpha_frame {
+                body.bytes(&fountain_alpha_block(f, frame));
+            }
+            body.zeros(8);
         }
         _ => {
             body.u16(0);
@@ -2158,6 +2237,86 @@ fn fild(v: Ver, id: u32, fill: &Fill) -> Vec<u8> {
         b.zeros(8);
     }
     b.done()
+}
+
+/// Whether any of the colours a fountain's record holds is not opaque.
+fn has_clear_stops(f: &tracedraw_core::Fountain) -> bool {
+    f.stops.iter().take(64).any(|s| s.opacity < 0.999)
+}
+
+/// The block (tag 1700) after a version 16+ fountain's colours that
+/// holds its run and each colour's transparency, as the version 23 file
+/// attached to #5852 has it after its fountain: `frame` (eight doubles:
+/// the run's centre, x and y, then a matrix a, c, e, b, d, f in the
+/// object box's units, as `parse::linear_frame` reads it), a 1, twelve
+/// zero bytes, then five bytes per colour (its alpha, 255 opaque to 0
+/// clear, two zero bytes, its midpoint in percent, a zero). With the
+/// style string's alphas alone the program that saved that file showed
+/// the clear colour opaque until it was clicked there.
+fn fountain_alpha_block(f: &tracedraw_core::Fountain, frame: [f64; 8]) -> Vec<u8> {
+    let mut data = Buf::default();
+    for x in frame {
+        data.f64(x);
+    }
+    data.u32(1).zeros(12);
+    for s in f.stops.iter().take(64) {
+        let alpha = (s.opacity.clamp(0.0, 1.0) * 255.0).round() as u8;
+        let mid = (s.mid.clamp(0.0, 1.0) * 100.0).round() as u8;
+        data.u8(alpha).zeros(2).u8(mid).u8(0);
+    }
+    let data = data.done();
+    let mut b = Buf::default();
+    b.u32(1700).u32(data.len() as u32).bytes(&data);
+    b.done()
+}
+
+/// The run of the linear fountain `f` (on the page, its nodes or its
+/// angle and edge pad placing it on `page_box`) in the box `local_box`
+/// of the object's own outline, `to_local` taking the page into the
+/// object's space: as `parse::linear_frame` reads it, the inverse of it.
+fn linear_frame_of(
+    f: &tracedraw_core::Fountain,
+    page_box: Rect,
+    to_local: Affine,
+    local_box: Rect,
+) -> Option<[f64; 8]> {
+    use tracedraw_core::Fountain as F;
+    if f.kind != tracedraw_core::FountainKind::Linear
+        || local_box.width() < 1e-9
+        || local_box.height() < 1e-9
+    {
+        return None;
+    }
+    let h = match f.handles {
+        Some(h) => h,
+        None => {
+            // The angle's run over the box, shortened by the edge pad.
+            let mut h = f.default_handles(page_box);
+            let (s, e) = (F::rel_to_page(page_box, h.start), F::rel_to_page(page_box, h.end));
+            let k = F::rel_to_page(page_box, h.skew);
+            let pad = f.edge_pad.clamp(0.0, 0.49);
+            let d = e - s;
+            let (s2, e2) = (s + d * pad, e - d * pad);
+            let rel = |p: Point| F::page_to_rel(page_box, p);
+            h.start = rel(s2);
+            h.end = rel(e2);
+            h.skew = rel(s2 + (k - s));
+            h
+        }
+    };
+    let local = |r: Point| F::page_to_rel(local_box, to_local * F::rel_to_page(page_box, r));
+    let (start, end, skew) = (local(h.start), local(h.end), local(h.skew));
+    let a = (end - start) / 2.0;
+    if !(a.hypot() > 1e-9 && a.x.is_finite() && a.y.is_finite()) {
+        return None;
+    }
+    let o = (start.to_vec2() + end.to_vec2()) / 4.0;
+    // The bands' axis as long as the run's half, as the files hold it.
+    let mut y = skew - start;
+    if y.hypot() > 1e-12 {
+        y = y * (a.hypot() / y.hypot());
+    }
+    Some([o.x, o.y, a.x, y.x, 0.0, a.y, y.y, 0.0])
 }
 
 /// Bytes of the identity matrix as six doubles.
@@ -2186,7 +2345,20 @@ fn outl(v: Ver, id: u32, s: Option<&Stroke>) -> Vec<u8> {
             Vec::new(),
         ),
         Some(s) => {
-            let mut t = 0x02u16;
+            let dash: Vec<u16> = s
+                .dash
+                .iter()
+                .take(10)
+                .map(|d| d.round().clamp(0.0, 65535.0) as u16)
+                .collect();
+            // 2 a solid line, 4 a dashed one: the program's own files of
+            // version 27 mark a dashed outline 4, and it drew a record
+            // marked 2 solid whatever dashes it held (#5944).
+            let mut t = if dash.iter().any(|d| *d > 0) {
+                0x04u16
+            } else {
+                0x02u16
+            };
             if s.scale_with_object {
                 t |= 0x20;
             }
@@ -2208,12 +2380,6 @@ fn outl(v: Ver, id: u32, s: Option<&Stroke>) -> Vec<u8> {
             } else {
                 units(s.width)
             };
-            let dash: Vec<u16> = s
-                .dash
-                .iter()
-                .take(10)
-                .map(|d| d.round().clamp(0.0, 65535.0) as u16)
-                .collect();
             (
                 t,
                 caps,
@@ -3058,6 +3224,9 @@ struct StyleUses {
     text_fill: u32,
     graphic_fill: u32,
     outline: u32,
+    /// The graphic style's outline: the drawing's default outline for new
+    /// graphics, as its fill is their default fill (#6296).
+    graphic_outline: u32,
     font: u16,
     /// The style flags of the face of `font` the styles name: the flags
     /// of its first `font` record (0x40 where the regular face is used
@@ -3099,6 +3268,23 @@ const DECORATION_LINES: [(i32, i32); 12] = [
     (287_878, 45_455),
 ];
 
+/// Whether `g` holds the built-in defaults for new graphics (no fill, the
+/// 0.2 mm outline in 100 % K), within a rounding of the width (#6296).
+/// Another black, an RGB one, is kept as the user's: a drawing opened
+/// with the built-in defaults gets the CMYK one.
+pub(crate) fn built_in_graphic_defaults(g: &tracedraw_core::document::DefaultProperties) -> bool {
+    let built_in = tracedraw_core::document::ObjectDefaults::default().graphic;
+    let (Some(s), Some(b)) = (g.stroke.as_ref(), built_in.stroke.as_ref()) else {
+        return false;
+    };
+    matches!(g.fill, Fill::None)
+        && (s.width - b.width).abs() < 1e-6
+        && Stroke {
+            width: b.width,
+            ..s.clone()
+        } == *b
+}
+
 /// `stlt`: the style table. Its tables (fills, outlines, fonts,
 /// alignments, spacings, character settings, then empty tab, bullet,
 /// indent, hyphenation and drop cap tables, and from version 9 one set11
@@ -3120,6 +3306,13 @@ fn stlt(v: Ver, uses: StyleUses) -> Vec<u8> {
     let (text_fill, graphic_fill) = (id(), id());
     let format_fills: Vec<u32> = uses.formats.iter().map(|_| id()).collect();
     let outline = id();
+    // A second outline entry only where the graphic style's outline is
+    // another record than the text styles' (#6296).
+    let graphic_outline = if uses.graphic_outline == uses.outline {
+        outline
+    } else {
+        id()
+    };
     let font = id();
     let format_fonts: Vec<u32> = uses.formats.iter().map(|_| id()).collect();
     let aligns: Vec<u32> = STYLE_ALIGNS.iter().map(|_| id()).collect();
@@ -3148,7 +3341,12 @@ fn stlt(v: Ver, uses: StyleUses) -> Vec<u8> {
         }
     }
     // Outlines: id, 4 unknown, the outline record.
-    t.u32(1).u32(outline).u32(0).u32(uses.outline);
+    if graphic_outline == outline {
+        t.u32(1).u32(outline).u32(0).u32(uses.outline);
+    } else {
+        t.u32(2).u32(outline).u32(0).u32(uses.outline);
+        t.u32(graphic_outline).u32(0).u32(uses.graphic_outline);
+    }
     // Fonts: id, a mask (0, 0xffff, 1 before 10; 0, 0xffff three times
     // and 1 after), then the font, size and style of the three scripts
     // (Latin, Asian, other), all in the one font: font id u16 and
@@ -3240,7 +3438,7 @@ fn stlt(v: Ver, uses: StyleUses) -> Vec<u8> {
     }
     t.u32(1).u32(GRAPHIC_STYLE_ID).u32(0).zeros(8);
     name(&mut t, "Default Graphic");
-    t.u32(graphic_fill).u32(outline);
+    t.u32(graphic_fill).u32(graphic_outline);
     for (i, (f, (fill, font))) in uses.formats.iter().zip(&format_entries).enumerate() {
         let label = format!("Text {}", i + 1);
         t.u32(2)
@@ -3934,6 +4132,63 @@ pub(crate) const NO_OUTLINE_JSON: &str = concat!(
     r#""width":"0"}"#
 );
 
+/// The `outline` of an object's style string for the outline `s`: all
+/// the members the program's own files of versions 16 to 27 give an
+/// outlined object (#1226: 25 members, `type` 0), in their order, with
+/// the outline's width (hairline 0), colour, nib (`aspect` the stretch in
+/// percent, `angle` in millionths of a degree as the outline record
+/// holds it), place on the line (`justification`), mitre limit in
+/// degrees (#384), dashes, ends, corners and its own flags (#5608,
+/// #5944). Arrowheads go out as curves beside the line, so none here.
+fn outline_style_json(s: &Stroke) -> String {
+    let width = if s.width <= Stroke::HAIRLINE + 1e-9 {
+        0
+    } else {
+        units(s.width)
+    };
+    let caps = match s.cap {
+        tracedraw_core::LineCap::Butt => 0,
+        tracedraw_core::LineCap::Round => 1,
+        tracedraw_core::LineCap::Square => 2,
+    };
+    let join = match s.join {
+        tracedraw_core::LineJoin::Miter => 0,
+        tracedraw_core::LineJoin::Round => 1,
+        tracedraw_core::LineJoin::Bevel => 2,
+    };
+    let justification = match s.position {
+        tracedraw_core::OutlinePosition::Center => 0,
+        tracedraw_core::OutlinePosition::Inside => 1,
+        tracedraw_core::OutlinePosition::Outside => 2,
+    };
+    let aspect = (s.stretch.clamp(0.01, 1.0) * 100.0).round() as u16;
+    let angle = (crate::nib_angle_write(s.nib_angle, s.stretch) * 1_000_000.0).round() as i32;
+    format!(
+        concat!(
+            r#"{{"angle":"{angle}","aspect":"{aspect}","behindFill":"{behind}","color":"{color}","#,
+            r#""dashAdjust":"0","dashDotSpec":"{dash}","dotLength":"0","endCaps":"{caps}","#,
+            r#""joinType":"{join}","justification":"{just}","leftArrow":"|0","#,
+            r#""leftArrowAttributes":"0|0|0|0|0|0|0","matrix":"1,0,0,0,1,0","#,
+            r#""miterLimit":"{miter}","overlapArrow":"0","overprint":"0","#,
+            r#""projectMatrix":"1,0,0,0,1,0","rightArrow":"|0","#,
+            r#""rightArrowAttributes":"0|0|0|0|0|0|0","scaleWithObject":"{scale}","#,
+            r#""screenSpec":"0,0,45000000,60,0","shareArrow":"0","type":"0","#,
+            r#""variableAttributes":"0|0","width":"{width}"}}"#
+        ),
+        angle = angle,
+        aspect = aspect,
+        behind = u8::from(s.behind_fill),
+        color = colour_spec(s.color),
+        dash = dash_dot_spec(Some(s)),
+        caps = caps,
+        join = join,
+        just = justification,
+        miter = Stroke::miter_angle_from_ratio(s.miter_ratio()),
+        scale = u8::from(s.scale_with_object),
+        width = width,
+    )
+}
+
 /// The style string of an object (versions 16+): its fill, outline and
 /// transparency.
 fn object_style_json(
@@ -3966,27 +4221,13 @@ fn object_style_json(
         // The dash pattern, ends and corners too (#5608): the program
         // that reads the files draws the outline from here, and a dashed
         // border with none of them came out solid, its corners rounded.
-        Some(s) => format!(
-            r#"{{"width":"{}","color":"{}","miterLimit":"{}","dashDotSpec":"{}","endCaps":"{}","joinType":"{}"}}"#,
-            if s.width <= Stroke::HAIRLINE + 1e-9 {
-                0
-            } else {
-                units(s.width)
-            },
-            colour_spec(s.color),
-            Stroke::miter_angle_from_ratio(s.miter_ratio()),
-            dash_dot_spec(Some(s)),
-            match s.cap {
-                tracedraw_core::LineCap::Butt => 0,
-                tracedraw_core::LineCap::Round => 1,
-                tracedraw_core::LineCap::Square => 2,
-            },
-            match s.join {
-                tracedraw_core::LineJoin::Miter => 0,
-                tracedraw_core::LineJoin::Round => 1,
-                tracedraw_core::LineJoin::Bevel => 2,
-            },
-        ),
+        //
+        // Every member, in the order the program's own files of versions
+        // 16 to 27 give an outlined object's outline, with `type` 0
+        // (#5944): with width, colour, mitre limit, dashes, ends and
+        // corners alone, a dashed border saved by 0.60 still opened solid
+        // with rounded corners there.
+        Some(s) => outline_style_json(s),
         // As the files of versions 16 to 27 hold an object without an
         // outline: every member with width 0 and no `type`. TraceDraw
         // wrote `{"type":"1","width":"0"}`, a type no file holds; the
@@ -4905,7 +5146,7 @@ impl<'a> Writer<'a> {
                                     && f.bold == sp.bold
                                     && f.italic == sp.italic
                             })
-                            .and_then(fonts::drawn_style);
+                            .and_then(|f| fonts::written_style(f, self.embed_fonts));
                         self.drawn_styles.insert(key, d);
                         d
                     }
@@ -4915,7 +5156,9 @@ impl<'a> Writer<'a> {
                         file_sp.italic = italic;
                         match weight {
                             700 => file_sp.bold = true,
-                            400 => {}
+                            // Bold thickened from the regular face goes
+                            // out regular beside it (#5830).
+                            400 => file_sp.bold = false,
                             w => file_sp.set_variation("wght", Some(f64::from(w))),
                         }
                     }
@@ -4979,13 +5222,22 @@ impl<'a> Writer<'a> {
                 .push((png.clone(), key.0, key.1, key.2, id));
             return id;
         }
-        let key = format!("{fill:?}");
+        self.fill_id_framed(fill, None)
+    }
+
+    /// [`Self::fill_id`] for a fill whose record holds its run in the
+    /// object's box (`frame`, see [`fild_framed`]): one record per run.
+    fn fill_id_framed(&mut self, fill: &Fill, frame: Option<[f64; 8]>) -> u32 {
+        let key = match frame {
+            Some(fr) => format!("{fill:?} {fr:?}"),
+            None => format!("{fill:?}"),
+        };
         if let Some(id) = self.fill_ids.get(&key) {
             return *id;
         }
         let id = self.next_fill;
         self.next_fill += 1;
-        self.fills.push(fild(self.v, id, fill));
+        self.fills.push(fild_framed(self.v, id, fill, frame));
         self.fill_ids.insert(key, id);
         id
     }
@@ -5194,11 +5446,23 @@ impl<'a> Writer<'a> {
             docl.push(list(b"fntt", fonts));
         }
         // Every object refers to a fill and an outline, and the styles to
-        // the fills of text (black) and graphics (none) and to no outline.
+        // the fills of text (black), no outline for text, and for graphics
+        // the drawing's defaults for new objects, which the file keeps in
+        // its default graphic style (#6296: they were lost, a .cdr opened
+        // with the built-in ones).
+        // The built-in defaults are written as before (no fill and no
+        // outline, which a reader takes for "none kept").
+        let graphic = &doc.defaults.graphic;
+        let (graphic_fill, graphic_stroke) = if built_in_graphic_defaults(graphic) {
+            (Fill::None, None)
+        } else {
+            (graphic.fill.clone(), graphic.stroke.clone())
+        };
         let uses = StyleUses {
             text_fill: self.fill_id(&Fill::Solid(Color::BLACK)),
-            graphic_fill: self.fill_id(&Fill::None),
+            graphic_fill: self.fill_id(&graphic_fill),
             outline: self.outline_id(None),
+            graphic_outline: self.outline_id(graphic_stroke.as_ref()),
             font: self.fonts.first().map(|(id, _)| *id).unwrap_or(1),
             font_flags: style_face,
             formats: std::mem::take(&mut self.text_formats),
@@ -6285,12 +6549,26 @@ impl<'a> Writer<'a> {
             Fill::Fountain(f) => {
                 let mut f = f.clone();
                 linear_handles_as_pad(&mut f, s.page_path().bounding_box());
-                crate::turn_fountain(&mut f, transform, -1.0);
+                crate::turn_fountain(&mut f, transform, -1.0, v.0 >= 16);
                 Fill::Fountain(f)
             }
             _ => fill.clone(),
         };
-        let fill_id = self.fill_id(&record_fill);
+        // A linear fountain with clear colours holds its run and their
+        // alphas in its record (#5852), in the box of the object's own
+        // outline.
+        let frame = match fill {
+            Fill::Fountain(f) if v.0 >= 16 && has_clear_stops(f) => {
+                let local = s.local_path().bounding_box();
+                let page = (transform * s.local_path()).bounding_box();
+                let mut plain = f.to_plain(64);
+                crate::mirror_centred_stops(&mut plain);
+                plain.handles = f.handles;
+                linear_frame_of(&plain, page, transform.inverse(), local)
+            }
+            _ => None,
+        };
+        let fill_id = self.fill_id_framed(&record_fill, frame);
         // A calligraphic nib that scales with the object as the file holds
         // it: before the object's matrix (#5427).
         let record_stroke = s.stroke.clone().map(|mut st| {
@@ -6345,7 +6623,7 @@ impl<'a> Writer<'a> {
             // program that reads them hold every one there (#5125): a
             // graded transparency in the style string alone opened
             // opaque in it.
-            if let Some(record) = self.transparency_record(s, transform, fill_id, centre) {
+            if let Some(record) = self.transparency_record(s, transform, fill_id) {
                 args.push((ARG_OPACITY, record));
                 ttil = true;
             }
@@ -6367,7 +6645,7 @@ impl<'a> Writer<'a> {
             // the 117-byte record of the files of those versions (#5725:
             // saved as them, every transparency went out opaque).
             if v.tagged() {
-                if let Some(record) = self.transparency_record(s, transform, fill_id, centre) {
+                if let Some(record) = self.transparency_record(s, transform, fill_id) {
                     args.push((ARG_OPACITY, record));
                 }
             }
@@ -6486,7 +6764,6 @@ impl<'a> Writer<'a> {
         s: &Shape,
         transform: Affine,
         fill_id: u32,
-        centre: Point,
     ) -> Option<Vec<u8>> {
         use tracedraw_core::FountainKind;
         let graded = self.graded.get(&s.id).cloned();
@@ -6533,18 +6810,33 @@ impl<'a> Writer<'a> {
                 let page_start = tracedraw_core::Fountain::rel_to_page(page_box, h.start);
                 let page_end = tracedraw_core::Fountain::rel_to_page(page_box, h.end);
                 let (start, end) = (inverse * page_start, inverse * page_end);
-                // The box is on the page as the object's `bbox` (#5399: the
-                // version 22 file of #1544 holds the object's page box
-                // grown to its run there). A box in the object's own space
-                // lay away from the object on the page, and the program
-                // that reads the files showed the run's handles but drew
-                // the object opaque.
-                let run_box = page_box
-                    .union_pt(page_start)
-                    .union_pt(page_end)
-                    - centre.to_vec2();
-                for x in [run_box.x0, run_box.y1, run_box.x1, run_box.y0] {
-                    rec.i32(units(x));
+                // Version 16+: no box, the object's own fill at 33 and -1
+                // at 57, as the version 23 file of #5852 the program that
+                // reads the files saved holds them (fills 1, the object's,
+                // and 2, the greys, at 33 and 105). The grey fill's number
+                // was written at 33 too, with the object's page box
+                // (#5399), and that program still opened the object
+                // opaque. Versions 13 to 15 keep the box on the page.
+                if self.v.style_strings() {
+                    rec.zeros(16);
+                } else {
+                    // The box in the object's own space, as the two
+                    // points: it was the page box, the same only for an
+                    // object drawn at its size, and on an object scaled
+                    // down the points of a linear run fell outside it, so
+                    // the reading program opened it opaque (#5873).
+                    let corners = [
+                        Point::new(page_box.x0, page_box.y0),
+                        Point::new(page_box.x1, page_box.y0),
+                        Point::new(page_box.x1, page_box.y1),
+                        Point::new(page_box.x0, page_box.y1),
+                    ];
+                    let own_box = corners.iter().fold(Rect::from_points(start, end), |r, &c| {
+                        r.union_pt(inverse * c)
+                    });
+                    for x in [own_box.x0, own_box.y1, own_box.x1, own_box.y0] {
+                        rec.i32(units(x));
+                    }
                 }
                 // The mask as a fountain of greys, its angle on the
                 // object's axis as fills are written.
@@ -6555,16 +6847,15 @@ impl<'a> Writer<'a> {
                     };
                     st.opacity = 1.0;
                 }
-                crate::turn_fountain(&mut grey, transform, -1.0);
+                crate::turn_fountain(&mut grey, transform, -1.0, self.v.0 >= 16);
                 let grey_id = self.fill_id(&Fill::Fountain(grey));
-                // A fountain's number at 33 (5, a fountain fill, in the
-                // file of #1544) and 0 at 57, as there.
-                rec.u32(1).u32(grey_id).u16(kind).u16(0);
+                let at_33 = if self.v.style_strings() { fill_id } else { grey_id };
+                rec.u32(1).u32(at_33).u16(kind).u16(0);
                 for x in [start.x, start.y, end.x, end.y] {
                     rec.i32(units(x));
                 }
                 // 125 at 57 in the version 13 and 15 files of #1257.
-                let at_57 = if self.v.style_strings() { 0 } else { 125 };
+                let at_57 = if self.v.style_strings() { u32::MAX } else { 125 };
                 rec.u32(at_57).f64(0.0).f64(100.0).u32(merge).u32(2).zeros(20);
                 rec.u32(grey_id).zeros(8);
             }
@@ -6576,8 +6867,19 @@ impl<'a> Writer<'a> {
                 let uniform_mark = u32::from(self.v.style_strings());
                 rec.zeros(16).u32(uniform_mark).u32(u32::MAX);
                 rec.u16(0).u16(0).zeros(16);
-                rec.u32(u32::MAX).f64(percent).f64(0.0).u32(merge).u32(2).zeros(20);
-                rec.u32(fill_id).zeros(8);
+                // Version 16+: 0 before the percent and, at 105, a black
+                // uniform fill of its own, as every uniform transparency
+                // of the version 27 file of #6053 holds them. The object's
+                // own fill was written there, and the program that reads
+                // the files saved showed the object opaque (#6053).
+                // Versions 13 to 15 keep -1 and the object's fill.
+                let (at_65, at_105) = if self.v.style_strings() {
+                    (0, self.fill_id(&Fill::Solid(Color::BLACK)))
+                } else {
+                    (u32::MAX, fill_id)
+                };
+                rec.u32(at_65).f64(percent).f64(0.0).u32(merge).u32(2).zeros(20);
+                rec.u32(at_105).zeros(8);
             }
         }
         Some(rec.done())
@@ -7135,9 +7437,9 @@ impl<'a> Writer<'a> {
         // own size, round, scalloped or chamfered (#1238), so the program
         // that reads the file can still edit them.
         if v.corner_rects() {
-            if let Some((rect, radii, kind, place)) = rect_v15(s) {
-                let t = place * Affine::translate((rect.x0, rect.y1));
-                let c = rect_v15_record(rect, radii, kind);
+            if let Some(r) = rect_v15(s) {
+                let t = r.place * Affine::translate((r.rect.x0, r.rect.y1));
+                let c = rect_v15_record(&r);
                 return self.place(s, OBJ_RECT, c, &s.fill, t, page_box, None, centre);
             }
         }
@@ -7193,6 +7495,38 @@ impl<'a> Writer<'a> {
                 // paragraph's.
                 let own_align = *align;
                 let file_spans = self.file_spans(spans);
+                // Bold TraceDraw thickens from a regular face goes out
+                // regular beside the embedded face (#5830); text all of it
+                // so, of one size and colour and with no outline of its
+                // own, takes an outline of its colour as wide as the
+                // thickening, so other programs show it as heavy as here.
+                let kept_source = s;
+                let thickened = file_spans
+                    .as_ref()
+                    .filter(|f| {
+                        s.stroke.is_none()
+                            && !f.is_empty()
+                            && spans.iter().zip(f.iter()).all(|(a, b)| a.bold && !b.bold)
+                            && spans.iter().all(|sp| {
+                                (sp.size_pt - spans[0].size_pt).abs() < 1e-9
+                                    && sp.fill.as_ref().is_none_or(|f| *f == s.fill)
+                            })
+                    })
+                    .and_then(|_| match &s.fill {
+                        Fill::Solid(c) => {
+                            let mut o = s.clone();
+                            let mut st = tracedraw_core::Stroke::new(
+                                *c,
+                                spans[0].size_pt * 25.4 / 72.0 * 0.02,
+                            );
+                            st.join = tracedraw_core::LineJoin::Round;
+                            st.cap = tracedraw_core::LineCap::Round;
+                            o.stroke = Some(st);
+                            Some(o)
+                        }
+                        _ => None,
+                    });
+                let s = thickened.as_ref().unwrap_or(s);
                 // Italic TraceDraw slants from an upright file goes out
                 // upright (#1733); the package's own member keeps the
                 // text, so TraceDraw opens it italic again. The box is the
@@ -7203,7 +7537,7 @@ impl<'a> Writer<'a> {
                         spans
                             .iter()
                             .zip(f.iter())
-                            .any(|(a, b)| a.italic && !b.italic)
+                            .any(|(a, b)| a.italic && !b.italic || a.bold && !b.bold)
                     })
                     .filter(|_| self.v.zip() && self.drawing_effects == 0)
                     .map(|f| {
@@ -7305,7 +7639,7 @@ impl<'a> Writer<'a> {
                         Some((record, character, style_for(*align))),
                         centre,
                     );
-                    self.keep_slanted(s, slant_kept, usdn_before);
+                    self.keep_slanted(kept_source, slant_kept, usdn_before);
                     return placed;
                 }
                 // The character settings of the first run, the width of
@@ -7346,7 +7680,7 @@ impl<'a> Writer<'a> {
                     Some((record, character, style_for(*align))),
                     centre,
                 );
-                self.keep_slanted(s, slant_kept, usdn_before);
+                self.keep_slanted(kept_source, slant_kept, usdn_before);
                 placed
             }
             _ => {

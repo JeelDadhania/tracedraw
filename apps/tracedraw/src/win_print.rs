@@ -11,8 +11,9 @@ use windows_sys::Win32::Foundation::HANDLE;
 use windows_sys::Win32::Graphics::Gdi::{
     CreateDCW, DeleteDC, GetDeviceCaps, ResetDCW, SetBrushOrgEx, SetStretchBltMode, StretchDIBits,
     BITMAPINFO, BITMAPINFOHEADER, BI_RGB, COLORONCOLOR, DEVMODEW, DIB_RGB_COLORS, DMCOLLATE_TRUE,
-    DMORIENT_LANDSCAPE, DMORIENT_PORTRAIT, DM_COLLATE, DM_COPIES, DM_IN_BUFFER, DM_ORIENTATION,
-    DM_OUT_BUFFER, DM_PAPERSIZE, HALFTONE, HDC, SRCCOPY,
+    DMORIENT_LANDSCAPE, DMORIENT_PORTRAIT, DM_COLLATE, DM_COPIES, DM_IN_BUFFER, DM_IN_PROMPT,
+    DM_ORIENTATION, DM_OUT_BUFFER, DM_PAPERLENGTH, DM_PAPERSIZE, DM_PAPERWIDTH, HALFTONE, HDC,
+    SRCCOPY,
 };
 use windows_sys::Win32::Graphics::Printing::{
     ClosePrinter, DocumentPropertiesW, EndDocPrinter, EndPagePrinter, GetPrinterDriverW,
@@ -127,9 +128,83 @@ pub fn send_postscript(printer: &str, data: &[u8], title: &str) -> Result<bool, 
 
 /// The printer's settings (DEVMODE) with its driver's private part, in a
 /// buffer aligned for the structure.
+#[derive(Clone)]
 struct DevMode(Vec<u64>);
 
+/// The settings chosen with Properties in the Print dialog, per printer,
+/// for the prints of this session only (#5892: Properties opened the
+/// printer's own preferences, the defaults of every program, and what was
+/// set there for one drawing stayed for everything printed afterwards).
+static JOB_SETTINGS: std::sync::Mutex<Vec<(String, DevMode)>> = std::sync::Mutex::new(Vec::new());
+
+fn job_settings(printer: &str) -> Option<DevMode> {
+    let kept = JOB_SETTINGS.lock().ok()?;
+    kept.iter()
+        .find(|(n, _)| n == printer)
+        .map(|(_, d)| d.clone())
+}
+
+/// Show the driver's settings for `printer` as the settings of the next
+/// prints of this drawing session, starting from what was chosen before,
+/// over the window `owner`. Windows' own defaults for the printer are left
+/// as they are. Ok(true) when the settings were taken, Ok(false) when the
+/// window was cancelled.
+pub fn edit_job_settings(printer: &str, owner: isize) -> Result<bool, String> {
+    let name = wide(printer);
+    let p = Printer::open(&name)?;
+    let start = match job_settings(printer) {
+        Some(d) => d,
+        None => DevMode::of(&p, &name)?,
+    };
+    // Room for the driver's whole structure, whatever size it gives now.
+    let size = unsafe {
+        DocumentPropertiesW(0, p.0, name.as_ptr(), std::ptr::null_mut(), std::ptr::null(), 0)
+    };
+    if size <= 0 {
+        return Err(format!("DocumentProperties: error {}", last_error()));
+    }
+    let mut out = DevMode(vec![0u64; (size as usize).div_ceil(8).max(start.0.len())]);
+    let answer = unsafe {
+        DocumentPropertiesW(
+            owner,
+            p.0,
+            name.as_ptr(),
+            out.0.as_mut_ptr().cast(),
+            start.ptr(),
+            DM_IN_BUFFER | DM_IN_PROMPT | DM_OUT_BUFFER,
+        )
+    };
+    // IDOK is 1, IDCANCEL 2; below 0 the driver failed.
+    if answer < 0 {
+        return Err(format!("DocumentProperties: error {}", last_error()));
+    }
+    if answer != 1 {
+        return Ok(false);
+    }
+    // The paper chosen there becomes the dialog's sheet (#5812).
+    if let Some(paper) = out.paper(&p, &name, printer) {
+        crate::printers::set_chosen_paper(paper);
+    }
+    if let Ok(mut kept) = JOB_SETTINGS.lock() {
+        kept.retain(|(n, _)| n != printer);
+        kept.push((printer.to_string(), out));
+    }
+    Ok(true)
+}
+
 impl DevMode {
+    /// The settings a print on the printer starts from: those chosen with
+    /// Properties this session, else the printer's defaults.
+    fn for_job(p: &Printer, name: &[u16], printer: &str) -> Result<DevMode, String> {
+        match job_settings(printer) {
+            Some(mut d) => {
+                d.merge(p, name);
+                Ok(d)
+            }
+            None => DevMode::of(p, name),
+        }
+    }
+
     fn of(p: &Printer, name: &[u16]) -> Result<DevMode, String> {
         let size = unsafe {
             DocumentPropertiesW(0, p.0, name.as_ptr(), std::ptr::null_mut(), std::ptr::null(), 0)
@@ -152,6 +227,33 @@ impl DevMode {
             return Err(format!("DocumentProperties: error {}", last_error()));
         }
         Ok(DevMode(buf))
+    }
+
+    /// The paper the settings ask for: its own width and length when the
+    /// driver gives them, else the size of the driver's paper they name;
+    /// and the orientation.
+    fn paper(&mut self, p: &Printer, name: &[u16], printer: &str) -> Option<crate::printers::ChosenPaper> {
+        let (fields, id, length, width, orientation) = {
+            let d = self.get();
+            let a = unsafe { d.Anonymous1.Anonymous1 };
+            (d.dmFields, a.dmPaperSize, a.dmPaperLength, a.dmPaperWidth, a.dmOrientation)
+        };
+        let own = (fields & DM_PAPERWIDTH != 0 && fields & DM_PAPERLENGTH != 0 && width > 0 && length > 0)
+            .then(|| (f64::from(width) / 10.0, f64::from(length) / 10.0));
+        let size = own.or_else(|| {
+            (fields & DM_PAPERSIZE != 0)
+                .then(|| papers(name, &port(p)))?
+                .into_iter()
+                .find(|&(i, _, _)| i == id)
+                .map(|(_, w, h)| (w, h))
+        })?;
+        let landscape = (fields & DM_ORIENTATION != 0)
+            .then_some(orientation == DMORIENT_LANDSCAPE as i16);
+        Some(crate::printers::ChosenPaper {
+            printer: printer.to_string(),
+            size: tracedraw_core::geometry::Size::new(size.0, size.1),
+            landscape,
+        })
     }
 
     fn get(&mut self) -> &mut DEVMODEW {
@@ -322,7 +424,7 @@ pub fn print_sheets(
 ) -> Result<String, PrintError> {
     let name = wide(printer);
     let p = Printer::open(&name).map_err(PrintError::NotSent)?;
-    let mut dm = DevMode::of(&p, &name).map_err(PrintError::NotSent)?;
+    let mut dm = DevMode::for_job(&p, &name, printer).map_err(PrintError::NotSent)?;
     let papers = papers(&name, &port(&p));
     {
         let d = dm.get();

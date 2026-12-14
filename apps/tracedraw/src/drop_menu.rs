@@ -81,12 +81,16 @@ pub enum DropAction {
     /// object under the drop, which becomes a clip frame if it is not
     /// one (discussion #5219).
     CopyContents,
+    /// The object under the drop takes the rotation, scale, slant and
+    /// mirroring of the first selected object, about its own centre
+    /// (#5752).
+    CopyTransforms,
     FitTextToPath,
     Cancel,
 }
 
 impl DropAction {
-    pub const ALL: [DropAction; 13] = [
+    pub const ALL: [DropAction; 14] = [
         DropAction::Move,
         DropAction::Copy,
         DropAction::CopyFill,
@@ -98,6 +102,7 @@ impl DropAction {
         DropAction::CopyHeight,
         DropAction::PlaceInside,
         DropAction::CopyContents,
+        DropAction::CopyTransforms,
         DropAction::FitTextToPath,
         DropAction::Cancel,
     ];
@@ -115,6 +120,7 @@ impl DropAction {
             DropAction::CopyHeight => "drop.copy_height_here",
             DropAction::PlaceInside => "drop.place_inside",
             DropAction::CopyContents => "drop.copy_contents_here",
+            DropAction::CopyTransforms => "drop.copy_transforms_here",
             DropAction::FitTextToPath => "menu.text.fit_text_to_path",
             DropAction::Cancel => "drop.cancel",
         }
@@ -148,6 +154,7 @@ impl DropAction {
                 | DropAction::CopyHeight
                 | DropAction::PlaceInside
                 | DropAction::CopyContents
+                | DropAction::CopyTransforms
                 | DropAction::FitTextToPath
         )
     }
@@ -362,6 +369,11 @@ impl App {
                     self.copy_contents_onto(target);
                 }
             }
+            DropAction::CopyTransforms => {
+                if let Some(target) = menu.target {
+                    self.copy_transforms_onto(target);
+                }
+            }
             DropAction::FitTextToPath => {
                 let (Some(at), Some((source, target))) =
                     (menu.fit_text_at, self.text_drop_pair(|| menu.target))
@@ -484,6 +496,47 @@ impl App {
         }
     }
 
+    /// Copy All Transformations Here (#5752): object `target` takes the
+    /// rotation, scale, slant and mirroring of the first selected object
+    /// (the linear part of its transform), staying centred where it is,
+    /// one undo step. False when nothing changed.
+    pub fn copy_transforms_onto(&mut self, target: ShapeId) -> bool {
+        if self.selection.contains(&target) {
+            return false;
+        }
+        let Some(src) = self.selection.first().and_then(|id| self.doc().find_shape(*id)).cloned()
+        else {
+            return false;
+        };
+        let Some(t) = self.doc().find_shape(target).cloned() else {
+            return false;
+        };
+        if t.locked {
+            return false;
+        }
+        let linear = |a: Affine| a.with_translation(Vec2::ZERO);
+        let (from, to) = (linear(t.transform), linear(src.transform));
+        if from.determinant().abs() < 1e-12 {
+            return false;
+        }
+        let c = self.own_visual_bounds(&t).center().to_vec2();
+        let change = Affine::translate(c) * to * from.inverse() * Affine::translate(-c);
+        if change == Affine::IDENTITY {
+            return false;
+        }
+        let cmds = [Command::TransformShapes {
+            shapes: vec![target],
+            transform: change,
+        }];
+        match self.engine.run_batch("Copy Transformations", &cmds) {
+            Ok(_) => true,
+            Err(error) => {
+                self.status = error.to_string();
+                false
+            }
+        }
+    }
+
     /// Copy Size Here, Copy Width Here, Copy Height Here: object `target`
     /// is stretched about its centre to the selection's width (`width`)
     /// and height (`height`) as drawn, one undo step (#4448).
@@ -574,6 +627,26 @@ impl App {
             });
         }
         if action == DropAction::CopyProperties {
+            // A text dropped on a text gives its character format too
+            // (font, size, style), as Copy Properties From does with Text
+            // ticked (#6249); before, only the colours came across.
+            if let tracedraw_core::document::ShapeKind::Text { spans: from, .. } = &src.kind {
+                if let Some(f) = from.iter().find(|sp| !sp.text.is_empty()).or(from.first()) {
+                    let now = crate::copy_props::kind_after(&cmds, &targets[0]);
+                    let mut kind = now.clone();
+                    if let tracedraw_core::document::ShapeKind::Text { spans, .. } = &mut kind {
+                        for sp in spans.iter_mut() {
+                            *sp = crate::copy_props::with_character_format(sp, f);
+                        }
+                        if kind != now {
+                            cmds.push(Command::SetShapeKind {
+                                shape: target,
+                                kind,
+                            });
+                        }
+                    }
+                }
+            }
             cmds.push(Command::SetOpacity {
                 shapes: vec![target],
                 opacity: first.opacity,
@@ -730,6 +803,28 @@ mod tests {
         // Offered in the drop menu with an object under the pointer.
         assert!(DropAction::CopySize.needs_target());
         assert_eq!(DropAction::CopyWidth.key(), "drop.copy_width_here");
+    }
+
+    /// #5752: Copy All Transformations Here turns and scales the object
+    /// under the drop as the dragged one is, about its own centre.
+    #[test]
+    fn copy_all_transformations_here() {
+        let mut app = App::headless();
+        let (a, b) = two_boxes(&mut app);
+        app.select(vec![a]);
+        app.transform_selection(Affine::rotate(0.5) * Affine::scale_non_uniform(2.0, 1.5));
+        let before = app.own_visual_bounds(&app.doc().find_shape(b).unwrap().clone()).center();
+        assert!(app.copy_transforms_onto(b));
+        let (sa, sb) = (
+            app.doc().find_shape(a).unwrap().transform,
+            app.doc().find_shape(b).unwrap().transform,
+        );
+        let (ca, cb) = (sa.as_coeffs(), sb.as_coeffs());
+        for k in 0..4 {
+            assert!((ca[k] - cb[k]).abs() < 1e-9, "{ca:?} {cb:?}");
+        }
+        let after = app.own_visual_bounds(&app.doc().find_shape(b).unwrap().clone()).center();
+        assert!((after - before).hypot() < 1e-6);
     }
 
     /// Discussion #5219: Copy Contents Here puts copies of a clip
@@ -996,6 +1091,7 @@ mod tests {
             (mods(false, false, true), true, true),
         ] {
             let mut app = App::headless();
+            app.settings.treat_all_filled = true;
             let (a, b) = two_boxes(&mut app);
             app.select(vec![a]);
             let over_b = bounds(&app, b).center();
@@ -1012,6 +1108,7 @@ mod tests {
         }
         // No keys: the menu, nothing changed yet.
         let mut app = App::headless();
+        app.settings.treat_all_filled = true;
         let (a, b) = two_boxes(&mut app);
         app.select(vec![a]);
         let before = app.doc().clone();
@@ -1042,6 +1139,8 @@ mod tests {
         };
         for target in [None, Some(ellipse)] {
             let mut app = App::headless();
+            app.settings.undo_selects_changed = true;
+            app.settings.treat_all_filled = true;
             let (a, mut b) = two_boxes(&mut app);
             if let Some(kind) = target.clone() {
                 b = app.new_shape(kind).expect("ellipse");
@@ -1111,6 +1210,56 @@ mod tests {
                 .all(|n| bb.inflate(1e-6, 1e-6).contains(s.transform * n.pos)));
         }
     }
+
+    /// #6249: Copy All Properties from a text onto another text gives
+    /// it the font, the size and the style too, not only the colours.
+    #[test]
+    fn copy_all_properties_onto_a_text_gives_its_font_and_size() {
+        use tracedraw_core::{Point, TextSpan};
+        let text = |app: &mut App, span: TextSpan, at: f64| {
+            app.new_shape(ShapeKind::Text {
+                spans: vec![span],
+                origin: Point::new(at, 100.0),
+                frame: None,
+                align: tracedraw_core::TextAlign::Left,
+                para: Default::default(),
+                on_path: None,
+            })
+            .expect("a text")
+        };
+        let mut app = App::headless();
+        let mut big = TextSpan::new("Big", "Georgia", 40.0);
+        big.bold = true;
+        let a = text(&mut app, big, 20.0);
+        let b = text(&mut app, TextSpan::new("small", "Arial", 12.0), 200.0);
+        app.run(Command::SetFill {
+            shapes: vec![a],
+            fill: Fill::Solid(Color::rgb8(200, 30, 30)),
+        });
+        app.select(vec![a]);
+        let menu = DropMenu {
+            screen: egui::Pos2::ZERO,
+            offset: Vec2::new(180.0, 0.0),
+            target: Some(b),
+            fit_text_at: None,
+        };
+        app.drop_action(menu, DropAction::CopyProperties);
+        let s = app.doc().find_shape(b).expect("b").clone();
+        let ShapeKind::Text { spans, .. } = &s.kind else {
+            panic!("not a text");
+        };
+        assert_eq!(spans[0].text, "small", "its own words stay");
+        assert_eq!(spans[0].font_family, "Georgia");
+        assert_eq!(spans[0].size_pt, 40.0);
+        assert!(spans[0].bold);
+        assert_eq!(s.fill, Fill::Solid(Color::rgb8(200, 30, 30)));
+        app.undo();
+        let s = app.doc().find_shape(b).expect("b").clone();
+        let ShapeKind::Text { spans, .. } = &s.kind else {
+            panic!("not a text");
+        };
+        assert_eq!(spans[0].font_family, "Arial", "one undo step");
+    }
 }
 
 #[cfg(test)]
@@ -1157,6 +1306,7 @@ mod context_menu_settings_tests {
     #[test]
     fn hidden_drop_rows_leave_modifier_drag_gestures_unchanged() {
         let mut app = App::headless();
+        app.settings.treat_all_filled = true;
         let source = app
             .new_shape(ShapeKind::Rect {
                 rect: tracedraw_core::Rect::new(0.0, 0.0, 10.0, 10.0),

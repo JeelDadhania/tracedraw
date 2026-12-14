@@ -123,6 +123,48 @@ pub fn parse_lpstat(output: &str) -> Vec<Printer> {
     by_name(out)
 }
 
+/// [`parse_lpstat`] for an `lpstat` that answers in another language
+/// than English, with the printers' names `names` from `lpstat -e`:
+/// macOS puts the list in the desktop's language whatever `LC_ALL`
+/// says, so "impressora NAME está ociosa." matched no English line and
+/// the list came out empty (#6167). Each name is a printer; a line
+/// that names it as its second word gives its details where they can be
+/// read, and a line ending in ": NAME" (the system's default, in any
+/// language) makes it the default.
+#[cfg_attr(target_os = "windows", allow(dead_code))]
+pub fn parse_lpstat_named(output: &str, names: &str) -> Vec<Printer> {
+    let mut out = parse_lpstat(output);
+    let names: Vec<&str> = names
+        .lines()
+        .map(str::trim)
+        .filter(|n| !n.is_empty() && !n.contains(char::is_whitespace))
+        .collect();
+    for name in &names {
+        if !out.iter().any(|p| p.name == *name) {
+            out.push(Printer {
+                name: (*name).to_string(),
+                ..Default::default()
+            });
+        }
+    }
+    if !out.iter().any(|p| p.default) {
+        let default = output.lines().find_map(|raw| {
+            if raw.starts_with([' ', '\t']) {
+                return None;
+            }
+            let (_, after) = raw.trim().rsplit_once(':')?;
+            let after = after.trim();
+            names.iter().find(|n| **n == after).copied()
+        });
+        if let Some(name) = default {
+            if let Some(p) = out.iter_mut().find(|p| p.name == name) {
+                p.default = true;
+            }
+        }
+    }
+    by_name(out)
+}
+
 /// The PowerShell command that lists Windows' printers, one per line:
 /// name, default (True or False), PrinterStatus, WorkOffline, location
 /// and comment, separated by tabs. `Win32_Printer` holds the printers
@@ -188,11 +230,34 @@ pub fn system_printers() -> Vec<Printer> {
         1024 * 1024,
         std::time::Duration::from_secs(5),
     );
+    let names = || {
+        crate::printer_query::lpstat_names("lpstat", 1024 * 1024, std::time::Duration::from_secs(5))
+            .map(|o| String::from_utf8_lossy(&o).into_owned())
+    };
     match out {
-        Ok(o) => parse_lpstat(&String::from_utf8_lossy(&o)),
+        Ok(o) => {
+            let text = String::from_utf8_lossy(&o);
+            let printers = parse_lpstat(&text);
+            if !printers.is_empty() {
+                return printers;
+            }
+            // Nothing in English: the list in the desktop's language,
+            // read by the printers' names (#6167).
+            let printers = match names() {
+                Ok(n) => parse_lpstat_named(&text, &n),
+                Err(e) => {
+                    log::info!("no printer names: lpstat -e: {e}");
+                    Vec::new()
+                }
+            };
+            if printers.is_empty() && !text.trim().is_empty() {
+                log::warn!("lpstat answered but no printer was read from it: {}", text.trim());
+            }
+            printers
+        }
         Err(e) => {
             log::info!("no printer list: lpstat: {e}");
-            Vec::new()
+            names().map(|n| parse_lpstat_named("", &n)).unwrap_or_default()
         }
     }
 }
@@ -254,6 +319,7 @@ pub fn starting_printer(remembered: Option<&str>, printers: &[Printer]) -> Optio
 /// driver or desktop (see [`DesktopTool`]) when one is installed, else
 /// the printer's page of the CUPS web interface in the browser.
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[cfg_attr(target_os = "windows", allow(dead_code))]
 pub fn properties_command(printer: &str) -> (String, Vec<String>) {
     let mut driver = std::fs::read(format!("/etc/cups/ppd/{printer}.ppd")).unwrap_or_default();
     // The PPD files are readable by the print system only on many
@@ -275,12 +341,14 @@ pub fn properties_command(printer: &str) -> (String, Vec<String>) {
 
 /// The desktop's printer settings tool, which opens one printer's
 /// properties with the options of its driver.
+#[cfg_attr(target_os = "windows", allow(dead_code))]
 const SETTINGS_TOOL: &str = "system-config-printer";
 
 /// A settings window for printers on Linux, tried in this order: the
 /// printer driver's own (TurboPrint printers, #4969), the printer
 /// settings tool, the KDE one and the GNOME one. The browser with the
 /// CUPS page is the last resort: the user wanted the driver's window.
+#[cfg_attr(target_os = "windows", allow(dead_code))]
 struct DesktopTool {
     program: &'static str,
     /// Words one of which the printer's PPD file or its CUPS attributes
@@ -292,6 +360,7 @@ struct DesktopTool {
     args: &'static [&'static str],
 }
 
+#[cfg_attr(target_os = "windows", allow(dead_code))]
 const DESKTOP_TOOLS: [DesktopTool; 4] = [
     DesktopTool {
         program: "turboprint",
@@ -311,6 +380,7 @@ const DESKTOP_TOOLS: [DesktopTool; 4] = [
 
 /// Whether `program` is on the PATH (never looked for on Windows or
 /// macOS).
+#[cfg_attr(target_os = "windows", allow(dead_code))]
 fn on_path(program: &str) -> bool {
     if cfg!(any(target_os = "windows", target_os = "macos")) {
         return false;
@@ -322,6 +392,7 @@ fn on_path(program: &str) -> bool {
 
 /// [`properties_command`], given the printer's PPD file `driver` (empty
 /// when none) and told which programs are installed.
+#[cfg_attr(target_os = "windows", allow(dead_code))]
 fn properties_command_with(
     printer: &str,
     driver: &[u8],
@@ -371,18 +442,68 @@ fn properties_command_with(
     ("xdg-open".into(), vec![url])
 }
 
+/// The paper chosen in a printer's own settings window (Properties in the
+/// Print dialog), for the dialog and Print Preview to take as the sheet
+/// (#5812: a roll printer's 1067 x 3000 mm form chosen there left the
+/// preview on the sheet it showed before).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChosenPaper {
+    pub printer: String,
+    /// Width and height, mm, upright (the shorter side first is not
+    /// required).
+    pub size: tracedraw_core::geometry::Size,
+    /// The orientation chosen there, when the driver gave one.
+    pub landscape: Option<bool>,
+}
+
+static CHOSEN_PAPER: std::sync::Mutex<Option<ChosenPaper>> = std::sync::Mutex::new(None);
+
+/// Keep `paper` for the Print dialog to take ([`take_chosen_paper`]).
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub fn set_chosen_paper(paper: ChosenPaper) {
+    if let Ok(mut slot) = CHOSEN_PAPER.lock() {
+        *slot = Some(paper);
+    }
+}
+
+/// The paper chosen in a printer's settings window since the last call.
+pub fn take_chosen_paper() -> Option<ChosenPaper> {
+    CHOSEN_PAPER.lock().ok()?.take()
+}
+
 /// Open `printer`'s settings ([`properties_command`]); Err says why not.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn open_properties(printer: &str) -> Result<(), String> {
+    // On Windows the driver's settings for this drawing's prints, over
+    // TraceDraw's window: the printer's preferences (`properties_command`)
+    // are the defaults of every program, and a change made there for one
+    // print stayed for good (#5892).
+    // The driver's window waits for its answer: on a thread of its own,
+    // as the file dialogs, so the drawing's window keeps painting.
+    #[cfg(target_os = "windows")]
+    {
+        let owner = unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow() };
+        let printer = printer.to_string();
+        std::thread::Builder::new()
+            .name("printer-settings".into())
+            .spawn(move || {
+                if let Err(e) = crate::win_print::edit_job_settings(&printer, owner) {
+                    log::warn!("printer settings of {printer}: {e}");
+                }
+            })
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+    #[cfg(not(target_os = "windows"))]
+    open_settings_tool(printer)
+}
+
+/// Start the printer's settings program ([`properties_command`]).
+#[cfg(not(any(target_arch = "wasm32", target_os = "windows")))]
+fn open_settings_tool(printer: &str) -> Result<(), String> {
     let (program, args) = properties_command(printer);
     let mut c = std::process::Command::new(&program);
     c.args(&args);
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt as _;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        c.creation_flags(CREATE_NO_WINDOW);
-    }
     let mut child = c.spawn().map_err(|e| format!("{program}: {e}"))?;
     // The desktop's settings tool that fails or gives up at once (a
     // printer it does not know by that name, a tool that cannot start on
@@ -1445,6 +1566,30 @@ fn run_watched(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #6167: on a Mac in Brazilian Portuguese `lpstat` answers in
+    /// Portuguese whatever LC_ALL says, and no line matched the English
+    /// ones: the list was empty. With the names from `lpstat -e` every
+    /// printer is listed, and the default is found by its name.
+    #[test]
+    fn a_printer_list_in_another_language_is_read_by_the_names() {
+        let out = "impressora HP_OfficeJet_Pro_7740 est\u{e1} ociosa.  ativada desde Sat Dec 12 17:54:23 2026\n\
+\tDescri\u{e7}\u{e3}o: HP OfficeJet Pro 7740\n\
+impressora Brother est\u{e1} ociosa.  ativada desde Sat Dec 12 17:54:23 2026\n\
+destino padr\u{e3}o do sistema: HP_OfficeJet_Pro_7740\n";
+        assert!(parse_lpstat(out).is_empty(), "no English line");
+        let p = parse_lpstat_named(out, "HP_OfficeJet_Pro_7740\nBrother\n");
+        let names: Vec<&str> = p.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, ["Brother", "HP_OfficeJet_Pro_7740"]);
+        assert!(p[1].default && !p[0].default);
+        // The names alone, when the long list could not be had.
+        let p = parse_lpstat_named("", "HP_OfficeJet_Pro_7740\n");
+        assert_eq!(p.len(), 1);
+        // English output is read as before, the names adding nothing.
+        let p = parse_lpstat_named("printer A is idle.\nsystem default destination: A\n", "A\n");
+        assert_eq!(p.len(), 1);
+        assert!(p[0].default && p[0].state == PrinterState::Ready);
+    }
 
     /// The Printer list comes from `lpstat`: every printer in name order,
     /// the default marked where it stands, with its state, description

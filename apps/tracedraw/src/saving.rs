@@ -141,6 +141,13 @@ pub fn hold_input(raw: &mut egui::RawInput) {
                 | egui::Event::WindowFocused(_)
                 | egui::Event::ModifiersChanged(_)
                 | egui::Event::Key { pressed: false, .. }
+                // A finger lifting: one on the Shift, Ctrl or Alt key on
+                // the drawing lets it go, which stayed down for good when
+                // the finger lifted while the drawing was saved (#6318).
+                | egui::Event::Touch {
+                    phase: egui::TouchPhase::End | egui::TouchPhase::Cancel,
+                    ..
+                }
         )
     });
     raw.dropped_files.clear();
@@ -157,8 +164,15 @@ pub fn window(app: &mut crate::app::App, ctx: &egui::Context) {
         return;
     };
     let waited = job.started.elapsed();
-    if waited < WINDOW_AFTER {
-        ctx.request_repaint_after(WINDOW_AFTER - waited);
+    // Options > General > "Progress bar for every save and open" (#5781):
+    // the window shows at once, for a small file too.
+    let after = if app.settings.progress_every_file {
+        std::time::Duration::ZERO
+    } else {
+        WINDOW_AFTER
+    };
+    if waited < after {
+        ctx.request_repaint_after(after - waited);
         return;
     }
     let name = job

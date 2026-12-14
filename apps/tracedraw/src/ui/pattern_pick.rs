@@ -83,7 +83,7 @@ impl PatternLibrary {
             width_px: *w,
             height_px: *h,
             size_mm: width_mm.max(0.1),
-            placement: Default::default(),
+            placement: tracedraw_core::style::PatternPlacement::with_object(),
         })
     }
 
@@ -223,7 +223,7 @@ pub fn bitmap_pattern_from_file(path: &std::path::Path) -> Result<Pattern, Strin
         width_px: w,
         height_px: h,
         size_mm: (f64::from(w) * 25.4 / dpi).max(0.1),
-        placement: Default::default(),
+        placement: tracedraw_core::style::PatternPlacement::with_object(),
     })
 }
 
@@ -339,11 +339,18 @@ pub fn folder_pictures_shown(
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default();
             let clicked = if names {
+                // The picture takes the click as its name does (#5966:
+                // a click on the thumbnail did nothing, only the name
+                // chose the picture).
                 ui.horizontal(|ui| {
-                    let (rect, _) =
-                        ui.allocate_exact_size(Vec2::splat(THUMB), egui::Sense::hover());
+                    let (rect, thumb) =
+                        ui.allocate_exact_size(Vec2::splat(THUMB), egui::Sense::click());
+                    let label = ui.selectable_label(false, name);
+                    if thumb.hovered() || label.hovered() {
+                        ui.painter().rect_filled(rect, 3.0, Tokens::tool_hover());
+                    }
                     draw(ui, rect, thumbs.1.get(f));
-                    ui.selectable_label(false, name).clicked()
+                    thumb.clicked() || label.clicked()
                 })
                 .inner
             } else {
@@ -632,6 +639,21 @@ mod tests {
     use super::*;
     use tracedraw_core::geometry::{Rect, Size};
     use tracedraw_core::{Color, Command, PatternTile};
+
+    #[test]
+    fn a_picture_pattern_follows_its_object() {
+        // A bitmap pattern given in the program moves, scales and turns
+        // with its object, as patterns usually do (D#5808).
+        let img = image::RgbaImage::from_pixel(4, 4, image::Rgba([200, 30, 30, 255]));
+        let png = crate::bitmap_fx::encode(&img).expect("png");
+        let path = std::env::temp_dir().join(format!("td-pattern-5808-{}.png", std::process::id()));
+        std::fs::write(&path, &png).expect("written");
+        let p = bitmap_pattern_from_file(&path).expect("pattern");
+        let _ = std::fs::remove_file(&path);
+        assert!(p.placement().transform_with_object);
+        // Library entries compare without their placement.
+        assert!(!PatternLibrary::plain(&p).placement().transform_with_object);
+    }
 
     fn vector(tile: f64) -> Pattern {
         let mut s = Shape::new(

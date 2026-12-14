@@ -1315,6 +1315,7 @@ pub(crate) fn tab_icon(tab: DockerTab) -> Option<TabIcon> {
         DockerTab::Effects => Some(|p, r| letters(p, r, "fx", 12.0)),
         DockerTab::Macros => Some(|p, r| glyph_pic(p, r, Glyph::Record)),
         DockerTab::PrintMerge => Some(|p, r| action_pic(p, r, crate::ui::icons::Action::Print)),
+        DockerTab::TraceCut => Some(|p, r| glyph_pic(p, r, Glyph::TraceCut)),
         DockerTab::PixelLayers
         | DockerTab::PixelSelection
         | DockerTab::PixelRetouch
@@ -1675,17 +1676,42 @@ fn docker_page(app: &mut App, ui: &mut Ui, tab: DockerTab) {
         crate::ui::objects_docker::objects_docker(app, ui);
         return;
     }
-    egui::ScrollArea::vertical()
-        .id_salt(("docker_scroll", tab.key()))
-        .show(ui, |ui| {
-            // The page is as wide as the panel: sizes taken from the room
-            // left (previews, fields) fit it, rather than the widest row
-            // widening the page past the panel's edge (#4323).
-            ui.set_max_width(ui.available_width());
-            crate::ui::docker_form::begin_page(ui);
-            docker_page_body(app, ui, tab);
-            crate::ui::docker_form::end_page(ui);
-        });
+    docker_scroll(ui, ("docker_scroll", tab.key()), |ui| {
+        // The page is as wide as the panel: sizes taken from the room
+        // left (previews, fields) fit it, rather than the widest row
+        // widening the page past the panel's edge (#4323).
+        ui.set_max_width(ui.available_width());
+        crate::ui::docker_form::begin_page(ui);
+        docker_page_body(app, ui, tab);
+        crate::ui::docker_form::end_page(ui);
+    });
+}
+
+/// A docker page's scroll area. The bar floats over the page, as
+/// everywhere else, but the page leaves it a strip of its own: the
+/// right-hand ends of the rows (the font list's arrow, the spin buttons)
+/// stay clear of it (#5995).
+fn docker_scroll(ui: &mut Ui, salt: impl egui::AsIdSalt, page: impl FnOnce(&mut Ui)) {
+    let scroll = ui.spacing().scroll;
+    ui.spacing_mut().scroll.floating_allocated_width = docker_bar_room(&scroll);
+    egui::ScrollArea::vertical().id_salt(salt).show(ui, |ui| {
+        // Scroll areas inside the page keep the usual style.
+        ui.spacing_mut().scroll = scroll;
+        page(ui);
+    });
+    ui.spacing_mut().scroll = scroll;
+}
+
+/// The strip a docker page leaves on its right for the scroll bar that
+/// floats there: the bar at its widest.
+fn docker_bar_room(scroll: &egui::style::ScrollStyle) -> f32 {
+    if scroll.floating {
+        scroll
+            .floating_allocated_width
+            .max(scroll.bar_width + scroll.bar_outer_margin)
+    } else {
+        scroll.floating_allocated_width
+    }
 }
 
 /// The page of `tab` inside its scroll area.
@@ -2633,6 +2659,9 @@ fn properties(app: &mut App, ui: &mut Ui) {
                 }
             }
             "effects" => {
+                // A clip frame shows the effects of the object it was made
+                // of, which its frame keeps (#6182).
+                let first = effects_wearer(first);
                 let id = first.id;
                 // Every effect the object wears, the live ones of its
                 // stack (envelope, contour, extrusion, shadows...) first,
@@ -3494,6 +3523,23 @@ fn toggle_section(app: &mut App, id: &str) {
     }
 }
 
+/// The object whose effects the Properties panel lists for `s`: `s`
+/// itself, or for a clip frame without effects of its own, its frame,
+/// which keeps the effects of the object placed around the contents
+/// (#6182). They showed on the page but could not be edited or hidden
+/// until the frame was taken apart.
+fn effects_wearer(s: &tracedraw_core::Shape) -> tracedraw_core::Shape {
+    let wears = |s: &tracedraw_core::Shape| {
+        !s.effect_stack().is_empty()
+            || s.shadow.is_some()
+            || s.raster_fx.as_ref().is_some_and(|r| !r.effects.is_empty())
+    };
+    match &s.kind {
+        ShapeKind::ClipFrame { frame, .. } if !wears(s) && wears(frame) => (**frame).clone(),
+        _ => s.clone(),
+    }
+}
+
 /// Properties > Effects: "Stackable effects here too", off by default,
 /// shows the Effects docker's list of stackable effects (bevel, shadows,
 /// glows, blur...) with their settings under the section's own, so they
@@ -4027,7 +4073,7 @@ fn fill_editor_mixed(
         // A pattern keeps its placement when its kind changes.
         let placement = match fill {
             Fill::Pattern(p) => *p.placement(),
-            _ => Default::default(),
+            _ => tracedraw_core::style::PatternPlacement::with_object(),
         };
         *fill = match kind {
             0 => Fill::None,
@@ -5440,6 +5486,12 @@ fn outline_editor(
     outline_editor_mixed(ui, stroke, lib, &StrokeMix::default(), &mut Vec::new(), false)
 }
 
+/// The outline width the Hairline box stands for: hairline itself, or no
+/// width at all (files that write a hairline as 0).
+fn is_hairline_width(width: f64) -> bool {
+    width <= 1e-9 || (width - Stroke::HAIRLINE).abs() <= 1e-9
+}
+
 /// [`outline_editor`] for a selection whose outlines differ as `mix`
 /// says: a value that differs shows empty (no colour, an empty width box,
 /// no button highlighted, a check box neither on nor off). Every control
@@ -5521,7 +5573,10 @@ fn outline_editor_mixed(
     }
     if let Some(s) = stroke {
         let width_mixed = mix.has(StrokeField::Width);
-        let mut hair = s.width <= Stroke::HAIRLINE + 1e-9;
+        // Hairline is its own width: a width the wheel or the box takes
+        // below it keeps the slider and the box, so the wheel can turn it
+        // back up (#5974: the box went away under the pointer).
+        let mut hair = is_hairline_width(s.width);
         if ui
             .add(egui::Checkbox::new(&mut hair, tr("docker.hairline")).indeterminate(width_mixed))
             .rich_tip(crate::ui::tips::keyed("docker.hairline"))
@@ -6166,6 +6221,7 @@ fn undo_docker(app: &mut App, ui: &mut Ui) {
     let n = undo.len();
     let mut goto: Option<usize> = None;
     for (i, l) in undo.iter().enumerate() {
+        let label = crate::i18n::history_label(l);
         let is_last = i + 1 == n;
         let desc = if is_last {
             "docker.undo_row_last_desc"
@@ -6173,8 +6229,8 @@ fn undo_docker(app: &mut App, ui: &mut Ui) {
             "docker.undo_row_desc"
         };
         if ui
-            .selectable_label(is_last, l.to_string())
-            .rich_tip_with(|| format!("{l}\n{}", tr(desc)))
+            .selectable_label(is_last, label.as_str())
+            .rich_tip_with(|| format!("{label}\n{}", tr(desc)))
             .clicked()
             && !is_last
         {
@@ -6187,12 +6243,13 @@ fn undo_docker(app: &mut App, ui: &mut Ui) {
         }
     }
     for l in redo.iter().rev() {
+        let label = crate::i18n::history_label(l);
         let _ = ui
             .selectable_label(
                 false,
-                egui::RichText::new(l.to_string()).color(Tokens::text_dim()),
+                egui::RichText::new(label.as_str()).color(Tokens::text_dim()),
             )
-            .rich_tip_with(|| format!("{l}\n{}", tr("docker.redo_row_desc")));
+            .rich_tip_with(|| format!("{label}\n{}", tr("docker.redo_row_desc")));
     }
     ui.add_space(6.0);
     ui.horizontal(|ui| {
@@ -6519,6 +6576,50 @@ pub(crate) mod tests {
             assert!(during || released, "the release applies");
             assert!(stroke.as_ref().is_some_and(|s| s.width > 1.5), "{stroke:?}");
         }
+    }
+
+    /// #5974: a width the wheel turns below hairline keeps the width box
+    /// and slider in the Properties docker, so the wheel can turn it back
+    /// up; hairline itself (and no width) shows the Hairline box alone.
+    #[test]
+    fn a_width_below_hairline_keeps_the_width_box() {
+        let app = App::headless();
+        let lib = crate::ui::line_style::OutlineLib::of(&app);
+        let shows_slider = |width: f64| {
+            let ctx = crate::theme::ui_context();
+            let mut stroke = Some(Stroke {
+                width,
+                ..Stroke::default()
+            });
+            let run = |stroke: &mut Option<Stroke>| {
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(400.0, 900.0),
+                    )),
+                    ..Default::default()
+                };
+                let mut out = ctx.run_ui(input, |ui| {
+                    outline_editor_mixed(
+                        ui,
+                        stroke,
+                        &lib,
+                        &StrokeMix::default(),
+                        &mut Vec::new(),
+                        false,
+                    );
+                });
+                out.textures_delta.clear();
+            };
+            run(&mut stroke);
+            run(&mut stroke);
+            crate::ui::slider::rail_rect(&ctx, "").is_some()
+        };
+        assert!(shows_slider(0.5));
+        assert!(shows_slider(0.05), "below hairline");
+        assert!(shows_slider(0.001), "the smallest width");
+        assert!(!shows_slider(Stroke::HAIRLINE), "hairline");
+        assert!(!shows_slider(0.0), "no width");
     }
 
     /// The texture editor applies its Scale slider however the value
@@ -8599,6 +8700,45 @@ pub(crate) mod tests {
         assert_eq!(extras, [1, 3, 4]);
     }
 
+    /// #6182: an object with effects made into a clip frame (Place
+    /// Inside) keeps them on its frame; Properties > Effects lists them
+    /// there, so they can be hidden and edited without taking the frame
+    /// apart.
+    #[test]
+    fn a_clip_frame_lists_the_effects_its_frame_keeps() {
+        let mut app = App::headless();
+        let rect = |app: &mut App, x: f64| {
+            app.new_shape(ShapeKind::Rect {
+                rect: tracedraw_core::geometry::Rect::new(x, 10.0, x + 50.0, 40.0),
+                radius: 0.0,
+                corners: None,
+            })
+            .expect("rect")
+        };
+        let frame = rect(&mut app, 10.0);
+        let inner = rect(&mut app, 20.0);
+        app.edit_bitmap_effects(frame, "Add Effect", |l| {
+            l.push(crate::fx::new_effect("gaussian_blur"))
+        });
+        app.place_inside(vec![inner], frame);
+        let clip = app.doc().find_shape(frame).cloned().expect("clip frame");
+        let ShapeKind::ClipFrame { frame: kept, .. } = &clip.kind else {
+            panic!("not a clip frame: {:?}", clip.kind);
+        };
+        let shown = effects_wearer(&clip);
+        assert_eq!(shown.id, kept.id, "the frame's effects");
+        let fx = app.bitmap_effects(shown.id);
+        assert_eq!(fx.len(), 1, "{fx:?}");
+        assert_eq!(fx[0].id, "gaussian_blur");
+        // Its eye there hides it on the frame.
+        app.edit_bitmap_effects(shown.id, "Hide Effect", |l| l[0].visible = false);
+        assert!(!app.bitmap_effects(shown.id)[0].visible);
+        // An object without a clip frame shows its own.
+        let plain = rect(&mut app, 100.0);
+        let s = app.doc().find_shape(plain).cloned().unwrap();
+        assert_eq!(effects_wearer(&s).id, plain);
+    }
+
     /// #4982: Properties > Effects lists the stackable effects of the
     /// Effects docker only when its box is ticked; off by default.
     #[test]
@@ -9024,6 +9164,49 @@ pub(crate) mod tests {
         );
         // 100 px of finger: egui's drag-to-scroll has no tap distance.
         assert!(offset() > 50.0, "the contents scrolled up: {}", offset());
+    }
+
+    /// #5995: a page longer than its docker leaves the floating scroll
+    /// bar a strip on its right, so the ends of its rows (the font list's
+    /// arrow) are not under the bar; a page that fits keeps the whole
+    /// width.
+    #[test]
+    fn a_long_docker_page_leaves_the_scroll_bar_its_strip() {
+        let ctx = crate::theme::ui_context();
+        let page_gap = |rows: usize| {
+            let right = std::cell::Cell::new(0.0f32);
+            let outer = std::cell::Cell::new(0.0f32);
+            let style = std::cell::Cell::new(egui::style::ScrollStyle::default());
+            for _ in 0..3 {
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(240.0, 160.0),
+                    )),
+                    ..Default::default()
+                };
+                let mut out = ctx.run_ui(input, |ui| {
+                    outer.set(ui.max_rect().right());
+                    style.set(ui.spacing().scroll);
+                    docker_scroll(ui, ("docker_scroll_test", rows), |ui| {
+                        for k in 0..rows {
+                            ui.label(format!("row {k}"));
+                        }
+                        right.set(ui.max_rect().right());
+                    });
+                });
+                out.textures_delta.clear();
+            }
+            (outer.get() - right.get(), style.get())
+        };
+        let (gap, scroll) = page_gap(100);
+        assert!(scroll.floating, "the bar floats over the page");
+        assert!(
+            gap >= scroll.bar_width + scroll.bar_outer_margin - 0.5,
+            "the page stops {gap} short of the edge"
+        );
+        let (gap, _) = page_gap(1);
+        assert!(gap < 1.0, "a page that fits keeps its width: {gap}");
     }
 
     /// #2599: the area of one closed object, holes out; none for an open

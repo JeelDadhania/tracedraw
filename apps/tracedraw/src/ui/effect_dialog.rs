@@ -1012,10 +1012,22 @@ pub fn effect_dialog(app: &mut App, ctx: &Context, st: &mut EffectState, close: 
                         .max_rect(r)
                         .layout(egui::Layout::top_down(egui::Align::Min)),
                 );
+                let panel = before_after::panel_spare_id("fx_params_scroll");
+                ctx.data_mut(|d| d.remove::<f32>(panel));
                 effect_settings(&mut col, app, st, spec, None);
+                // The room under the settings: below them in the column,
+                // and inside their panel, which takes the room it is given.
+                let inside = ctx.data(|d| d.get_temp::<f32>(panel)).unwrap_or(0.0);
+                let used = col.min_rect().height() - inside;
                 ui.allocate_rect(r, Sense::hover());
                 ok = super::dialogs::ok_cancel(ui, close);
+                if !compact {
+                    fit_settings_only(ctx, spec.id, r.height() - used);
+                }
             });
+        if ok || *close {
+            ctx.data_mut(|d| d.remove::<String>(egui::Id::new(FITTED)));
+        }
         finish(app, ctx, st, ok, *close);
         return;
     }
@@ -1079,7 +1091,35 @@ pub fn effect_dialog(app: &mut App, ctx: &Context, st: &mut EffectState, close: 
 
 /// The settings-only window's first size and its smallest.
 pub const SETTINGS_ONLY_SIZE: Vec2 = Vec2::new(380.0, 600.0);
-pub const SETTINGS_ONLY_MIN: Vec2 = Vec2::new(320.0, 380.0);
+pub const SETTINGS_ONLY_MIN: Vec2 = Vec2::new(320.0, 220.0);
+
+/// The effect whose settings-only window was fitted to its settings.
+const FITTED: &str = "fx_settings_only_fitted";
+
+/// Values only: the window is fitted once to the settings of the effect
+/// `id` when it opens (or Values only is ticked), `spare` being the room
+/// under them this frame (#5859). It kept the size made for the largest
+/// effects, a tall empty space under the few values of most, where
+/// Gaussian Blur's own small window fitted. The user sizes it after.
+fn fit_settings_only(ctx: &Context, id: &str, spare: f32) {
+    let key = egui::Id::new(FITTED);
+    if ctx.data(|d| d.get_temp::<String>(key)).as_deref() == Some(id) {
+        return;
+    }
+    let Some(rect) = crate::ui::chrome::Window::salted_rect(ctx, "fx_settings_only") else {
+        return;
+    };
+    ctx.data_mut(|d| d.insert_temp(key, id.to_string()));
+    let room = ctx.content_rect().height() - 8.0;
+    let height = (rect.height() - spare + 8.0)
+        .max(SETTINGS_ONLY_MIN.y)
+        .min(room.max(SETTINGS_ONLY_MIN.y));
+    if spare.is_finite() && (height - rect.height()).abs() > 4.0 {
+        let fitted = Rect::from_min_size(rect.min, Vec2::new(rect.width(), height));
+        crate::ui::chrome::Window::set_salted_rect(ctx, "fx_settings_only", fitted);
+        ctx.request_repaint();
+    }
+}
 
 /// The compact window of an effect with a single value (#4091): its first
 /// size and its smallest.
@@ -1289,7 +1329,14 @@ fn original_row(ui: &mut Ui, app: &mut App, st: &mut EffectState) {
                 "dialog.fx_show_original",
                 "dialog.fx_show_original_desc",
             ));
-        st.show_original = st.preview && held.is_pointer_button_down_on();
+        // Held as long as the button pressed on it stays down: egui lets
+        // go of a press on a plain button once it is too long for a click
+        // (0.8 s), and the effect came back while still held (#6190).
+        let pressed_here = ui.input(|i| {
+            i.pointer.primary_down()
+                && i.pointer.press_origin().is_some_and(|p| held.rect.contains(p))
+        });
+        st.show_original = st.preview && (held.is_pointer_button_down_on() || pressed_here);
         // Gaussian Blur's small window counts as Values only, and its box
         // turns the small window on and off for it alone (#4484): ticked
         // while the window was small, unticking it did nothing.
@@ -1573,5 +1620,73 @@ mod tests {
             assert!(!channel_key_of(k, "r"), "{k}");
         }
         assert!(channel_key_of("rgb3y", "rgb"));
+    }
+}
+
+#[cfg(test)]
+mod show_original_tests {
+    use super::*;
+
+    /// #6190: Show Original held down for seconds keeps the drawing
+    /// without the effect; it came back after the press grew too long
+    /// for a click, the button still held.
+    #[test]
+    fn show_original_stays_on_while_held_for_seconds() {
+        let ctx = crate::theme::ui_context();
+        let mut app = App::headless();
+        let mut st = EffectState::new("gaussian_blur");
+        st.preview = true;
+        let rect = std::cell::Cell::new(egui::Rect::NOTHING);
+        let frame = |events: Vec<egui::Event>, t: f64, st: &mut EffectState, app: &mut App| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))),
+                events,
+                time: Some(t),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show_inside(ui, |ui| {
+                    let top = ui.cursor().min;
+                    original_row(ui, app, st);
+                    rect.set(egui::Rect::from_min_size(top, egui::vec2(10.0, 10.0)));
+                });
+            });
+            out.textures_delta.clear();
+        };
+        frame(Vec::new(), 0.0, &mut st, &mut app);
+        let at = rect.get().center();
+        frame(
+            vec![
+                egui::Event::PointerMoved(at),
+                egui::Event::PointerButton {
+                    pos: at,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            0.1,
+            &mut st,
+            &mut app,
+        );
+        let mut t = 0.1;
+        while t < 3.0 {
+            t += 0.1;
+            frame(Vec::new(), t, &mut st, &mut app);
+            assert!(st.show_original, "let go at {t:.1} s while still held");
+        }
+        frame(
+            vec![egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            t + 0.1,
+            &mut st,
+            &mut app,
+        );
+        frame(Vec::new(), t + 0.2, &mut st, &mut app);
+        assert!(!st.show_original);
     }
 }

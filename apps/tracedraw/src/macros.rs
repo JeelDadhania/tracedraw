@@ -1563,8 +1563,15 @@ mod tests {
     }
 
     fn temp(name: &str) -> PathBuf {
-        let d =
-            std::env::temp_dir().join(format!("tracedraw-macros-{name}-{}", std::process::id()));
+        // A number of its own for each call: tests that run at the same
+        // time with projects of the same name ("Forms", "Leds") each took
+        // the other's folder away, and installing then failed now and then.
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let d = std::env::temp_dir().join(format!(
+            "tracedraw-macros-{name}-{}-{n}",
+            std::process::id()
+        ));
         let _ = std::fs::remove_dir_all(&d);
         d
     }
@@ -2234,6 +2241,45 @@ mod tests {
             .find(|s| matches!(s.fill, tracedraw_core::Fill::Solid(c) if c == white))
             .expect("a shape filled with the ink");
         assert!(filled.overprint_fill);
+    }
+
+    #[test]
+    fn a_macro_refreshes_the_document_palette_from_the_drawing() {
+        // #5835: empty the document palette swatch by swatch, then fill it
+        // with the colours the drawing uses.
+        let code = "Sub Go()\r\n\
+            Dim s As Shape, documentPalette As Palette, drawing As Document\r\n\
+            Dim swatchIndex As Long\r\n\
+            Set drawing = ActiveDocument\r\n\
+            Set s = ActiveLayer.CreateRectangle2(10, 10, 40, 20)\r\n\
+            s.Fill.UniformColor.RGBAssign 255, 0, 0\r\n\
+            Set documentPalette = drawing.Palette\r\n\
+            Debug.Print \"before \" & documentPalette.Colors.count\r\n\
+            For swatchIndex = documentPalette.Colors.count To 1 Step -1\r\n\
+            documentPalette.RemoveColor swatchIndex\r\n\
+            Next swatchIndex\r\n\
+            Debug.Print \"empty \" & drawing.Palette.ColorCount\r\n\
+            drawing.AddColorsToDocPalette True, 8\r\n\
+            Debug.Print \"after \" & drawing.Palette.ColorCount\r\n\
+            End Sub\r\n";
+        let mut app = app_with(project("Pal", code, Vec::new()));
+        let green = tracedraw_core::Color::rgb8(0, 200, 0);
+        let blue = tracedraw_core::Color::rgb8(0, 0, 200);
+        app.run(tracedraw_core::Command::SetDocumentPalette {
+            colors: vec![green, blue],
+        });
+        app.run_macro(0, "Main", "Go");
+        drive(&mut app, |_| {});
+        assert!(app.macros.error.is_none(), "{:?}", app.macros.error);
+        let out = &app.scripts_output;
+        assert!(out.iter().any(|l| l == "before 2"), "{out:?}");
+        assert!(out.iter().any(|l| l == "empty 0"), "{out:?}");
+        // The rectangle's red fill and its outline's colour.
+        assert!(out.iter().any(|l| l == "after 2"), "{out:?}");
+        let pal = &app.doc().palette;
+        assert_eq!(pal.len(), 2);
+        assert!(pal.contains(&tracedraw_core::Color::rgb8(255, 0, 0)));
+        assert!(!pal.contains(&green) && !pal.contains(&blue));
     }
 
     #[test]

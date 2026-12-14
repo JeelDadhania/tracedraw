@@ -512,6 +512,10 @@ pub enum Drag {
         /// The rectangle corners the drag changes along with the one
         /// dragged (the chosen ones, when it is among them).
         chosen: [bool; 4],
+        /// Other rectangles with chosen corners, as they were when the
+        /// drag began: a chosen corner dragged changes theirs by the same
+        /// amount (#6163).
+        others: Vec<tracedraw_core::Shape>,
         begun: bool,
         /// Degrees an ellipse's node has turned through.
         turn: f64,
@@ -1400,6 +1404,10 @@ pub struct App {
     /// The point the last files were dropped at and where the next file
     /// of that drop starts, when Options lines dropped files up (#5261).
     pub drop_row: Option<(Point, f64)>,
+    /// Files dropped with one that asks a question first (how to read a
+    /// PDF's text, which pages): each waits its turn, so the answer does
+    /// not lose the others (#5883).
+    pub drop_queue: std::collections::VecDeque<(PathBuf, crate::drop_files::DropOn, Option<Point>)>,
     /// A file drag over the window, to tell a drop or a leave that never
     /// reached the program on Windows (#2686).
     pub file_drag: crate::drop_files::FileDrag,
@@ -1633,6 +1641,9 @@ pub struct App {
     /// The colour eyedropper started from the status bar's outline part
     /// (#4671): the colour goes to the outline without Shift.
     pub eyedropper_to_outline: bool,
+    /// The outline, not the fill, chosen with X for the Color
+    /// Eyedropper's Shift+click (Options > Edit, #5666).
+    pub color_target_outline: bool,
     /// The Shape tool's Bulge, percent: 100 bows a segment into a quarter
     /// circle, negative the other way (#3335).
     pub segment_bulge: f64,
@@ -1678,7 +1689,9 @@ pub struct App {
     pub palette_shades: Option<(Color, egui::Pos2)>,
     /// All colours of a palette at once (the expand button): which row.
     pub palette_expanded: Option<crate::ui::palette::Row>,
-    pub raster: std::cell::RefCell<crate::raster::Raster>,
+    pub raster: Box<std::cell::RefCell<crate::raster::Raster>>,
+    /// The exposed parts of the page border, reused while the view zooms.
+    pub(crate) zoom_page_border: std::cell::RefCell<crate::canvas::ZoomPageBorder>,
     /// The low-resolution picture of an object whose contour or shadow
     /// is dragged (D#4226).
     pub effect_preview: std::cell::RefCell<Option<crate::effect_drag_preview::EffectPreview>>,
@@ -1942,6 +1955,18 @@ pub struct App {
     /// it was made for.
     pub straight_text_doc:
         std::cell::RefCell<Option<(u64, ShapeId, std::rc::Rc<tracedraw_core::Document>)>>,
+    /// The canvas background while an open B-spline is being extended.
+    pub(crate) spline_preview_background:
+        std::cell::RefCell<Option<crate::canvas::SplinePreviewBackground>>,
+    /// Set by `constrain_held`: Shift alone holds the curve's next
+    /// segment straight, so the step is 45 degrees (#5774).
+    pub constrain_straight: std::cell::Cell<bool>,
+    /// The misspelled-word underlines of every text on the page (#5822),
+    /// kept for the drawing, revision, page and text being typed.
+    #[allow(clippy::type_complexity)]
+    pub page_spelling_marks: std::cell::RefCell<
+        Option<((u64, u64, tracedraw_core::PageId, Option<ShapeId>), std::rc::Rc<Vec<(Point, Point, f64)>>)>,
+    >,
     /// Bitmaps > Edit Inside: the picture whose pixels are being edited
     /// in place (see pixel_edit_app.rs).
     pub pixel_edit: Option<Box<crate::pixel_edit_app::PixelEdit>>,
@@ -2002,6 +2027,10 @@ pub struct App {
     /// a printer's spooler can take minutes and the window stays usable
     /// meanwhile (#810). The status it ends with.
     pub print_job: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
+    /// Prints sent before the last one and still on their way, each to
+    /// its own printer: how each ends still goes to the status bar
+    /// (#6114).
+    pub print_jobs_before: Vec<std::sync::mpsc::Receiver<Result<String, String>>>,
     /// How far the print on its way has come, for the status bar.
     pub print_progress: std::sync::Arc<crate::printers::PrintProgress>,
     /// A large `.tdraw` being read off the interface's thread, with its
@@ -2048,6 +2077,12 @@ pub struct App {
     pub print_range_applied: Option<(usize, String, usize, u32)>,
     pub preview_selected_only: bool,
     pub page_sorter: bool,
+    /// Page Overview took the Multipage View's place when it opened, so
+    /// closing it brings that view back (#6159).
+    pub sorter_left_multipage: bool,
+    /// Page Overview: the pages picked with Ctrl+click to move or copy
+    /// together (#5721).
+    pub overview_picked: Vec<tracedraw_core::PageId>,
     /// View > Multipage View: every page laid out beside the current one.
     pub multipage: bool,
     /// Objects of the facing page brought onto the current page to be
@@ -2057,6 +2092,9 @@ pub struct App {
     pub spread_adopted: Vec<crate::multipage::Adopted>,
     /// The wheel zoom still gliding (#1648).
     pub zoom_glide: crate::view_motion::ZoomGlide,
+    /// "Center mouse when zooming with the mouse wheel": where the pointer
+    /// was and where it was sent, until the system has moved it (#5839).
+    pub wheel_warp: Option<(Pos2, Pos2)>,
     /// Help > Benchmark: the run going on or just finished.
     pub benchmark: crate::ui::benchmark::Bench,
     /// The pan's slide after a flick (#831).
@@ -2718,6 +2756,10 @@ pub struct App {
     /// The document revision connectors were last checked at (see
     /// [`App::refresh_connectors`]).
     pub connectors_checked: u64,
+    /// The drawing state (engine instance, revision) whose bitmap effects
+    /// on vector objects were last checked against their sources: the
+    /// check walks every object, and ran on every frame (#5910).
+    pub raster_fx_checked: (u64, u64),
     /// The revision and selection of the last connector radius change,
     /// so a drag of the field is one undo step.
     pub connector_radius_step: Option<(u64, Vec<ShapeId>)>,
@@ -3078,6 +3120,8 @@ pub enum DockerTab {
     Effects,
     Macros,
     PrintMerge,
+    /// The TraceCut tools, each opening its own window (#5823).
+    TraceCut,
     /// The image editing mode's panels (Bitmaps > Edit Inside): kept out
     /// of [`DockerTab::ALL`], shown only in that mode.
     PixelLayers,
@@ -3117,7 +3161,7 @@ impl DockerTab {
         DockerTab::PixelHistory,
     ];
 
-    pub const ALL: [DockerTab; 56] = [
+    pub const ALL: [DockerTab; 57] = [
         DockerTab::Properties,
         DockerTab::Objects,
         DockerTab::Hints,
@@ -3174,6 +3218,7 @@ impl DockerTab {
         DockerTab::Effects,
         DockerTab::Macros,
         DockerTab::PrintMerge,
+        DockerTab::TraceCut,
     ];
 
     /// Window > Panels, in groups divided by separators (the object
@@ -3222,7 +3267,7 @@ impl DockerTab {
             DockerTab::ColorStyles,
             DockerTab::FillGallery,
         ],
-        &[DockerTab::Shelf, DockerTab::Links],
+        &[DockerTab::Shelf, DockerTab::Links, DockerTab::TraceCut],
         &[
             DockerTab::Undo,
             DockerTab::Hints,
@@ -3310,6 +3355,7 @@ impl DockerTab {
             DockerTab::Macros => "docker.macros",
             DockerTab::Effects => "docker.effects",
             DockerTab::PrintMerge => "docker.print_merge",
+            DockerTab::TraceCut => "docker.tracecut",
             DockerTab::PixelLayers => "pixel.section.layers",
             DockerTab::PixelSelection => "pixel.section.selection",
             DockerTab::PixelRetouch => "pixel.section.retouch",
@@ -3865,6 +3911,7 @@ impl App {
             clipboard: None,
             drop_question: Vec::new(),
             drop_row: None,
+            drop_queue: std::collections::VecDeque::new(),
             file_drag: Default::default(),
             // Duplicate leaves the copy in place, ready to be moved,
             // scaled or turned; the next one repeats that (#1494).
@@ -3978,6 +4025,7 @@ impl App {
             eyedropper_sample: 1,
             eyedropper_screen: false,
             eyedropper_to_outline: false,
+            color_target_outline: false,
             segment_bulge: 50.0,
             screen_sample: None,
             screen_sample_frames: 0,
@@ -3998,7 +4046,8 @@ impl App {
             doc_palette_current: None,
             palette_shades: None,
             palette_expanded: None,
-            raster: std::cell::RefCell::new(crate::raster::Raster::default()),
+            raster: Default::default(),
+            zoom_page_border: Default::default(),
             effect_preview: Default::default(),
             node_drag_shown: None,
             visual_cache: std::cell::RefCell::new((u64::MAX, Default::default())),
@@ -4096,6 +4145,9 @@ impl App {
             symmetry_doc: Default::default(),
             symbol_live_doc: Default::default(),
             straight_text_doc: Default::default(),
+            spline_preview_background: Default::default(),
+            constrain_straight: Default::default(),
+            page_spelling_marks: Default::default(),
             pixel_edit: None,
             pixel_opts: Default::default(),
             pixel_kept: Default::default(),
@@ -4120,6 +4172,7 @@ impl App {
             print_tiles: None,
             printer_fetch: None,
             print_job: None,
+            print_jobs_before: Vec::new(),
             print_progress: Default::default(),
             opening: None,
             opening_next: Vec::new(),
@@ -4137,9 +4190,12 @@ impl App {
             print_range_applied: None,
             preview_selected_only: false,
             page_sorter: false,
+            sorter_left_multipage: false,
+            overview_picked: Vec::new(),
             multipage: false,
             spread_adopted: Vec::new(),
             zoom_glide: Default::default(),
+            wheel_warp: None,
             benchmark: Default::default(),
             pan_inertia: Default::default(),
             font_sampler: Default::default(),
@@ -4419,6 +4475,7 @@ impl App {
             text_follow_checked: 0,
             connector_radius: 3.0,
             connectors_checked: u64::MAX,
+            raster_fx_checked: (u64::MAX, u64::MAX),
             connector_radius_step: None,
             recognize: Default::default(),
             sketch: Default::default(),
@@ -5498,6 +5555,9 @@ impl App {
             color_views: self.color_docker.shown,
             color_lock: self.color_docker.lock,
             color_live: self.color_docker.live,
+            color_wheel: self.color_docker.wheel,
+            color_harmonies: self.color_docker.harmonies,
+            color_harmony: self.color_docker.harmony_rule,
             align_to: self.align_to.id().into(),
             align_use_outline: self.align_use_outline,
             distribute_to: self.distribute_to.id().into(),
@@ -5525,6 +5585,9 @@ impl App {
         self.color_docker.shown = p.color_views;
         self.color_docker.lock = p.color_lock;
         self.color_docker.live = p.color_live;
+        self.color_docker.wheel = p.color_wheel;
+        self.color_docker.harmonies = p.color_harmonies;
+        self.color_docker.harmony_rule = p.color_harmony;
         self.align_to = crate::ops2::AlignTo::from_id(&p.align_to);
         self.align_use_outline = p.align_use_outline;
         self.distribute_to = crate::ops::DistributeTo::from_id(&p.distribute_to);
@@ -7031,6 +7094,12 @@ impl App {
     }
 
     pub fn zoom_step(&mut self, zoom_in: bool) {
+        // Options > Tools > Zoom/Pan: by a fixed percent each time (#5886).
+        if let Some(f) = self.settings.key_zoom_factor() {
+            let cur = self.zoom_percent();
+            self.set_zoom_percent(if zoom_in { cur * f } else { cur / f });
+            return;
+        }
         let levels = [
             10.0, 25.0, 50.0, 75.0, 100.0, 150.0, 200.0, 300.0, 400.0, 800.0, 1600.0,
         ];
@@ -9581,15 +9650,31 @@ impl App {
         if shapes.len() < 2 {
             return;
         }
+        // Objects inside a group are grouped there (#6237): the new group
+        // is found among that group's objects.
+        let first = shapes.first().copied();
+        let parent = first.and_then(|id| self.doc().ancestors(id).last().copied());
         self.selection.clear();
         self.run(Command::Group { shapes });
-        let group = self
-            .page_layers()
-            .into_iter()
-            .flat_map(|l| &l.shapes)
-            .filter(|s| matches!(s.kind, ShapeKind::Group { .. }))
-            .max_by_key(|s| s.id)
-            .map(|g| g.id);
+        let inner = parent.and_then(|p| match &self.doc().find_shape(p)?.kind {
+            ShapeKind::Group { children } => children
+                .iter()
+                .filter(|s| match &s.kind {
+                    ShapeKind::Group { children } => children.iter().any(|c| Some(c.id) == first),
+                    _ => false,
+                })
+                .map(|g| g.id)
+                .next(),
+            _ => None,
+        });
+        let group = inner.or_else(|| {
+            self.page_layers()
+                .into_iter()
+                .flat_map(|l| &l.shapes)
+                .filter(|s| matches!(s.kind, ShapeKind::Group { .. }))
+                .max_by_key(|s| s.id)
+                .map(|g| g.id)
+        });
         if let Some(g) = group {
             self.selection = vec![g];
         }
@@ -10137,7 +10222,12 @@ impl App {
             self.doc_palette_current = Some(i);
             return;
         }
-        if !self.settings.palette.auto_update_document || matches!(c, Color::Registration) {
+        // A colour passed over while dragging in a picker waits for the
+        // button to be let go (#6030).
+        if self.palette_hold
+            || !self.settings.palette.auto_update_document
+            || matches!(c, Color::Registration)
+        {
             return;
         }
         let mut colors = self.doc().palette.clone();
@@ -10146,6 +10236,25 @@ impl App {
             Ok(_) => self.doc_palette_current = Some(self.doc().palette.len() - 1),
             Err(e) => self.status = e.to_string(),
         }
+    }
+
+    /// An outline colour picked by dragging in a colour picker (the text
+    /// outline swatch of Properties > Character): while the button is held
+    /// every change replaces the step the drag made before, and the colour
+    /// joins the document palette only when the button is let go
+    /// (`end_live_stroke`), not every shade passed over (#6030).
+    pub fn apply_outline_color_live(&mut self, c: Color) {
+        if let Some((rev, _)) = self.live_stroke {
+            if rev == self.engine.revision() {
+                let _ = self.engine.undo();
+            }
+        }
+        let before = self.engine.revision();
+        self.palette_hold = true;
+        self.apply_outline_color(Some(c));
+        self.palette_hold = false;
+        let after = self.engine.revision();
+        self.live_stroke = (after != before).then_some((after, Some(c)));
     }
 
     pub fn apply_outline_color(&mut self, color: Option<Color>) {
@@ -10946,7 +11055,7 @@ impl App {
             && opened_read.is_none()
             && !(ext == "cdr" && self.open_damaged_anyway)
         {
-            let from = if ext == "tdraw" {
+            let from = if ext == "tdraw" && !self.settings.progress_every_file {
                 crate::opening::BACKGROUND_FROM
             } else {
                 0
@@ -11758,7 +11867,10 @@ impl App {
             } else {
                 std::borrow::Cow::Borrowed(&*carried)
             };
-            if progress && self.save_on_worker && crate::saving::is_large(&path, &doc) {
+            if progress
+                && self.save_on_worker
+                && (self.settings.progress_every_file || crate::saving::is_large(&path, &doc))
+            {
                 let state = (self.engine.instance(), self.engine.revision());
                 let copy = doc.into_owned();
                 match crate::saving::Saving::start(path.clone(), copy, version, state) {
@@ -12517,7 +12629,7 @@ impl App {
         // Selected only from the start, when the options say so and
         // something is selected (#3208).
         if self.settings.formats.export_selected_only && !self.selection.is_empty() {
-            st.selection_only = true;
+            st.set_selection_only(true);
         }
         let skip = self.settings.formats.skip_export_dialog && !show_options;
         // With the options window turned off there is no Selected only box
@@ -12525,7 +12637,7 @@ impl App {
         // wrote the whole page with objects selected). Shift shows the
         // window to choose otherwise.
         if skip {
-            st.selection_only = !self.selection.is_empty();
+            st.set_selection_only(!self.selection.is_empty());
         }
         if EXPORT_FILE_FIRST {
             choose_export_file(self, st, skip);
@@ -12763,7 +12875,11 @@ impl App {
         }
         #[cfg(target_arch = "wasm32")]
         let _ = tx.send(job());
-        self.print_job = Some(rx);
+        // A print still on its way (another drawing to another printer)
+        // goes on; its outcome is still told (#6114).
+        if let Some(before) = self.print_job.replace(rx) {
+            self.print_jobs_before.push(before);
+        }
     }
 
     /// A large drawing read off the interface's thread (#2849): once it
@@ -12801,8 +12917,29 @@ impl App {
     /// The outcome of the print on its way, once there is one, into the
     /// status bar. Returns whether a print is still on its way.
     pub fn poll_print_job(&mut self) -> bool {
+        // The prints sent before the last one: each says how it ended
+        // once it has (#6114).
+        let mut i = 0;
+        while i < self.print_jobs_before.len() {
+            let r = match self.print_jobs_before[i].try_recv() {
+                Ok(r) => r,
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    i += 1;
+                    continue;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    Err(crate::i18n::tr("dialog.print_failed"))
+                }
+            };
+            self.print_jobs_before.remove(i);
+            self.status = match r {
+                Ok(msg) => msg,
+                Err(e) => format!("{}: {e}", crate::i18n::tr("dialog.print_failed")),
+            };
+        }
+        let earlier = !self.print_jobs_before.is_empty();
         let Some(rx) = &self.print_job else {
-            return false;
+            return earlier;
         };
         let done = match rx.try_recv() {
             Ok(r) => r,
@@ -12831,7 +12968,7 @@ impl App {
             Err(e) => format!("{}: {e}", crate::i18n::tr("dialog.print_failed")),
         };
         self.print_job = None;
-        false
+        earlier
     }
 
     /// The printer list once it has been read: into the Print dialog's
@@ -13541,8 +13678,9 @@ impl App {
     }
 
     /// Import a text document (TXT, RTF, DOCX) as a paragraph text frame
-    /// filling the page inside 20 mm margins, or the document's own
-    /// margins when it gives them (DOCX). A text longer than the page
+    /// as wide as the page inside 20 mm margins, or the document's own
+    /// margins when it gives them (DOCX), and as tall as its lines (#5828).
+    /// A text longer than the page
     /// goes on over new pages after the current one, of its size, in
     /// frames linked one to the next; a page break of the file starts a
     /// new page (#4780). One undo step.
@@ -13584,6 +13722,29 @@ impl App {
                 };
                 for f in &mut frames {
                     f.name = name.clone();
+                }
+                // A text that fits on the page comes in a frame as tall as
+                // its lines, its top edge where the page's text starts,
+                // not a frame filling the page below it (#5828).
+                if let [only] = frames.as_mut_slice() {
+                    if let ShapeKind::Text {
+                        spans,
+                        origin,
+                        frame: Some(frame),
+                        align,
+                        para,
+                        ..
+                    } = &mut only.kind
+                    {
+                        if let Some((o, f)) =
+                            crate::text_frames::grown_frame(spans, *origin, *frame, *align, para)
+                        {
+                            if f.height < frame.height {
+                                *origin = o;
+                                *frame = f;
+                            }
+                        }
+                    }
                 }
                 let first = frames.remove(0);
                 let first_id = first.id;
@@ -14816,7 +14977,10 @@ pub fn circle_on_base_height(len: f64, height: f64) -> f64 {
 }
 
 /// The curve of the 3-point curve tool from `a` to `b` through `c`: a
-/// quadratic through `c` at its middle, written as a cubic; with `arc`
+/// quadratic through `c`, written as a cubic, that passes `c` at the
+/// share of the way given by the square roots of its distances to the
+/// ends (so a third point near one end still gives a round bow, #6032;
+/// at the middle when `c` is as far from both); with `arc`
 /// (the constrain key held, #934) the arc of the circle through the
 /// three points, a bow standing evenly on its chord wherever `c` is
 /// (the quadratic when the points are in a line or nearly).
@@ -14837,7 +15001,7 @@ pub fn three_point_curve(
             return p;
         }
     }
-    let ctrl = Point::new(2.0 * c.x - 0.5 * (a.x + b.x), 2.0 * c.y - 0.5 * (a.y + b.y));
+    let ctrl = three_point_quad_control(a, b, c);
     let mut path = tracedraw_core::BezPath::new();
     path.move_to(a);
     path.curve_to(
@@ -14846,6 +15010,25 @@ pub fn three_point_curve(
         b,
     );
     path
+}
+
+/// The control point of the quadratic from `a` to `b` that passes `c` at
+/// t = √|ac| / (√|ac| + √|cb|) (#6032). That share keeps the bow round
+/// when `c` lies near one end, where passing it at the middle bent the
+/// curve sharply there. At t = ½ (and when `c` sits on an end) it is the
+/// quadratic through `c` at its middle.
+fn three_point_quad_control(a: Point, b: Point, c: Point) -> Point {
+    let (ra, rb) = ((c - a).hypot().sqrt(), (b - c).hypot().sqrt());
+    let mut t = ra / (ra + rb);
+    if !(t.is_finite() && t > 1e-6 && t < 1.0 - 1e-6) {
+        t = 0.5;
+    }
+    let s = 1.0 - t;
+    let k = 2.0 * t * s;
+    Point::new(
+        (c.x - s * s * a.x - t * t * b.x) / k,
+        (c.y - s * s * a.y - t * t * b.y) / k,
+    )
 }
 
 /// Options > Tools > Curves > Smoother 3-point curves (#5381): one cubic
@@ -15532,6 +15715,39 @@ mod tests {
             assert_eq!(asked.len(), 1);
             assert_eq!(asked[0].file_name(), Some("Saved as.svg"));
         }
+    }
+
+    #[test]
+    fn export_selection_default_replaces_the_previous_all_objects_scope() {
+        use crate::ui::dialogs::{Dialog, ExportState, EXPORT_FILE_FIRST};
+
+        let mut app = App::headless();
+        app.settings.formats.remember_last = false;
+        app.settings.formats.export_selected_only = true;
+        app.settings.formats.skip_export_dialog = false;
+        app.settings.export_all_objects_choice = true;
+        app.keep_export_choices(&ExportState {
+            all_objects: true,
+            remember: true,
+            ..ExportState::default()
+        });
+        let id = app
+            .new_shape(ShapeKind::Rect {
+                rect: Rect::new(0.0, 0.0, 10.0, 10.0),
+                radius: 0.0,
+                corners: None,
+            })
+            .expect("rect");
+        app.select(vec![id]);
+        if EXPORT_FILE_FIRST {
+            crate::files::test_save::answer(Some(PathBuf::from("selection.png")));
+        }
+        app.export_with_options();
+        crate::files::test_save::finish(&mut app);
+        let Dialog::Export(st) = &app.dialog else {
+            panic!("expected export options");
+        };
+        assert!(st.selection_only && !st.all_objects);
     }
 
     /// A deselect by accident: Undo right after it selects the copies of
@@ -16859,6 +17075,37 @@ mod tests {
         assert_eq!(app.toolbox_last[0], crate::tools::GROUPS[0].tools[0]);
     }
 
+    /// #6237: Ctrl+G on objects picked inside a group groups them there,
+    /// the new group selected, and one undo takes it back.
+    #[test]
+    fn grouping_objects_inside_a_group_selects_the_new_group() {
+        let mut app = App::headless();
+        let ids: Vec<ShapeId> = (0..5)
+            .map(|k| {
+                let x = k as f64 * 20.0;
+                rect_shape(&mut app, Rect::new(x, 0.0, x + 10.0, 10.0), true)
+            })
+            .collect();
+        app.selection = ids.clone();
+        app.group_selection();
+        let outer = app.selection[0];
+        app.selection = vec![ids[1], ids[2], ids[3]];
+        app.group_selection();
+        let [inner] = app.selection.as_slice() else {
+            panic!("one group selected: {:?}", app.selection);
+        };
+        assert_eq!(app.doc().ancestors(*inner), vec![outer]);
+        let ShapeKind::Group { children } = &app.doc().find_shape(*inner).unwrap().kind else {
+            panic!("a group");
+        };
+        assert_eq!(children.len(), 3);
+        app.undo();
+        let ShapeKind::Group { children } = &app.doc().find_shape(outer).unwrap().kind else {
+            panic!("the outer group");
+        };
+        assert_eq!(children.len(), 5);
+    }
+
     fn rect_shape(app: &mut App, r: Rect, filled: bool) -> ShapeId {
         let id = app
             .new_shape(ShapeKind::Rect {
@@ -16910,8 +17157,9 @@ mod tests {
         app.view.zoom = 1.0;
         let id = rect_shape(&mut app, Rect::new(10.0, 10.0, 60.0, 60.0), false);
         let inside = Point::new(35.0, 35.0);
-        // Treated as filled by default: a click inside takes it.
-        assert!(app.settings.treat_all_filled);
+        // Treated as filled (off by default): a click inside takes it.
+        assert!(!crate::settings::Settings::default().treat_all_filled);
+        app.settings.treat_all_filled = true;
         assert_eq!(app.hit_test(inside), Some(id));
         app.settings.treat_all_filled = false;
         assert_eq!(app.hit_test(inside), None);
@@ -17891,6 +18139,7 @@ mod undo_selection_tests {
     #[test]
     fn undo_and_redo_select_what_the_step_changed() {
         let mut app = App::headless();
+        app.settings.undo_selects_changed = true;
         let a = rect(&mut app, 10.0);
         let b = rect(&mut app, 60.0);
         app.select(vec![a]);

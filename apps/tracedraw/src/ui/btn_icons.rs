@@ -369,6 +369,8 @@ fn exact(key: &str) -> Option<Src> {
         "toolbar.clockwise" => Src::B(B::Clockwise),
         "toolbar.counterclockwise" => Src::B(B::CounterClockwise),
         "toolbar.line_arc" => Src::Pic(Pic::Arc),
+        "toolbar.freehand_click_ends" => Src::Pic(Pic::ToLine),
+        "toolbar.clip_contents_outline" => Src::B(B::Border),
         "toolbar.line_arc_flip" => Src::B(B::FlipArc),
         "toolbar.parallel" | "toolbar.parallel_lines" | "toolbar.parallel_both" => Src::B(B::Parallel),
         "toolbar.radial" | "toolbar.graph_radial" => Src::B(B::Radial),
@@ -442,7 +444,8 @@ fn exact(key: &str) -> Option<Src> {
         "docker.delete_layer"
         | "docker.collapse_layers"
         | "docker.expand_layers"
-        | "docker.layers_start_collapsed" => Src::B(B::Layer),
+        | "docker.layers_start_collapsed"
+        | "docker.layers_only" => Src::B(B::Layer),
         "docker.layer_to_master" | "docker.master_to_page" | "docker.move_to_page" => Src::B(B::MoveTo),
         "docker.go_to_page" => Src::Glyph(Glyph::PageGoto),
         "docker.show_on" | "command_search.hide_field" => Src::B(B::Eye),
@@ -471,7 +474,9 @@ fn exact(key: &str) -> Option<Src> {
         "guides.move_to" => Src::B(B::MoveTo),
         "guides.modify" => Src::B(B::Pencil),
         "guides.duplicate" => Src::Glyph(Glyph::Duplicate),
-        "guides.clear" | "docker.data_clear_all" => Src::B(B::Clear),
+        "guides.clear" | "docker.data_clear_all" | "tracecut.weed_click_clear" => {
+            Src::B(B::Clear)
+        }
         "docker.data_format" => Src::B(B::Field),
         "fill_gallery.add" => Src::B(B::Plus),
         "qr.logo_pick" => Src::B(B::Picture),
@@ -993,6 +998,14 @@ pub trait IconUi {
         key: &str,
         add: impl FnOnce(&mut Ui) -> R,
     ) -> egui::InnerResponse<Option<R>>;
+    /// [`Self::imenu_button`] for a menu of fields to type into: a click
+    /// inside it keeps it open, only a click outside, Esc or the button
+    /// again closes it (#6112: a click in a field closed it).
+    fn imenu_button_of_fields<R>(
+        &mut self,
+        key: &str,
+        add: impl FnOnce(&mut Ui) -> R,
+    ) -> egui::InnerResponse<Option<R>>;
 }
 
 impl IconUi for Ui {
@@ -1018,36 +1031,64 @@ impl IconUi for Ui {
         key: &str,
         add: impl FnOnce(&mut Ui) -> R,
     ) -> egui::InnerResponse<Option<R>> {
-        let side = icon_side(self);
-        let alone = picture_alone(key);
-        let atoms = b_atoms(key, side, tr(key).into());
-        let (response, inner) = if egui::containers::menu::is_in_menu(self) {
-            egui::containers::menu::SubMenuButton::new(atoms).ui(self, add)
-        } else {
-            let (response, inner) = egui::containers::menu::MenuButton::new(atoms).ui(self, add);
-            // Options > Display > Open lists on hover.
-            crate::ui::hover_open::button_list(&response);
-            (response, inner)
-        };
-        if has(key) {
-            // The picture sits first, after the button's padding.
-            let pad = self.spacing().button_padding;
-            let r = Rect::from_min_size(
-                Pos2::new(
-                    response.rect.min.x + pad.x,
-                    response.rect.center().y - side / 2.0,
-                ),
-                Vec2::splat(side),
-            );
-            paint(self, r, key, response.enabled());
-        }
-        let response = if alone {
-            response.on_hover_text(tr(key))
-        } else {
-            response
-        };
-        egui::InnerResponse::new(inner.map(|i| i.inner), response)
+        menu_button_with(self, key, None, add)
     }
+
+    fn imenu_button_of_fields<R>(
+        &mut self,
+        key: &str,
+        add: impl FnOnce(&mut Ui) -> R,
+    ) -> egui::InnerResponse<Option<R>> {
+        let config = egui::containers::menu::MenuConfig::new()
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+        menu_button_with(self, key, Some(config), add)
+    }
+}
+
+/// [`IconUi::imenu_button`] with the menu's own `config`, when given.
+fn menu_button_with<R>(
+    this: &mut Ui,
+    key: &str,
+    config: Option<egui::containers::menu::MenuConfig>,
+    add: impl FnOnce(&mut Ui) -> R,
+) -> egui::InnerResponse<Option<R>> {
+    let side = icon_side(this);
+    let alone = picture_alone(key);
+    let atoms = b_atoms(key, side, tr(key).into());
+    let (response, inner) = if egui::containers::menu::is_in_menu(this) {
+        let mut b = egui::containers::menu::SubMenuButton::new(atoms);
+        if let Some(c) = config {
+            b = b.config(c);
+        }
+        b.ui(this, add)
+    } else {
+        let mut b = egui::containers::menu::MenuButton::new(atoms);
+        if let Some(c) = config {
+            b = b.config(c);
+        }
+        let (response, inner) = b.ui(this, add);
+        // Options > Display > Open lists on hover.
+        crate::ui::hover_open::button_list(&response);
+        (response, inner)
+    };
+    if has(key) {
+        // The picture sits first, after the button's padding.
+        let pad = this.spacing().button_padding;
+        let r = Rect::from_min_size(
+            Pos2::new(
+                response.rect.min.x + pad.x,
+                response.rect.center().y - side / 2.0,
+            ),
+            Vec2::splat(side),
+        );
+        paint(this, r, key, response.enabled());
+    }
+    let response = if alone {
+        response.on_hover_text(tr(key))
+    } else {
+        response
+    };
+    egui::InnerResponse::new(inner.map(|i| i.inner), response)
 }
 
 fn q(r: Rect, x: f32, y: f32) -> Pos2 {

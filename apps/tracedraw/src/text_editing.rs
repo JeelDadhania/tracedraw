@@ -9,7 +9,7 @@ use tracedraw_core::document::text_outline::{merge_stretch, TextRequest};
 use tracedraw_core::geometry::{Affine, Point, Rect};
 use tracedraw_core::{
     merge_equal_spans, spans_apply, spans_char_count, spans_delete, spans_insert, spans_text,
-    split_spans_at, Color, Command, Fill, ShapeId, ShapeKind, Stroke, TextSpan,
+    split_spans_at, Color, Command, Fill, Shape, ShapeId, ShapeKind, Stroke, TextSpan,
 };
 use tracedraw_text::TextLayout;
 
@@ -50,6 +50,9 @@ pub struct NewText {
     pub step: u64,
 }
 
+/// The undo step of a change autocorrect makes while typing (#5816).
+pub(crate) const AUTOCORRECT_STEP: &str = "Autocorrect";
+
 impl TextEdit {
     pub fn at_end(shape: ShapeId, len: usize) -> Self {
         TextEdit {
@@ -85,6 +88,37 @@ pub struct TextClip {
     /// without their own show.
     pub fill: Fill,
     pub stroke: Option<Stroke>,
+}
+
+impl TextClip {
+    /// Characters `a..b` of `spans`, the text of an object filled with
+    /// `fill` and outlined with `stroke`, as copied here; with the text
+    /// to put on the system clipboard for other applications.
+    pub(crate) fn of_chars(
+        spans: &[TextSpan],
+        (a, b): (usize, usize),
+        fill: Fill,
+        stroke: Option<Stroke>,
+    ) -> (TextClip, String) {
+        let (_, rest) = split_spans_at(spans, a);
+        let (picked, _) = split_spans_at(&rest, b.saturating_sub(a));
+        let plain = plain_text_of(&picked);
+        (
+            TextClip {
+                plain: unify_line_ends(&plain),
+                spans: picked,
+                fill,
+                stroke,
+            },
+            plain,
+        )
+    }
+
+    /// The copied characters as they look in a text filled with
+    /// `to_fill` and outlined with `to_stroke`.
+    pub(crate) fn spans_for(&self, to_fill: &Fill, to_stroke: &Option<Stroke>) -> Vec<TextSpan> {
+        spans_looking_the_same(&self.spans, &self.fill, &self.stroke, to_fill, to_stroke)
+    }
 }
 
 /// Text from a clipboard with its line ends as `\n`.
@@ -130,7 +164,7 @@ fn spans_looking_the_same(
 }
 
 /// `spans` with `ins` put in at character `at`.
-fn spans_insert_spans(spans: &[TextSpan], at: usize, ins: &[TextSpan]) -> Vec<TextSpan> {
+pub(crate) fn spans_insert_spans(spans: &[TextSpan], at: usize, ins: &[TextSpan]) -> Vec<TextSpan> {
     let (head, tail) = split_spans_at(spans, at);
     let mut out = head;
     out.extend(ins.iter().filter(|sp| !sp.text.is_empty()).cloned());
@@ -1027,6 +1061,9 @@ impl App {
             });
         }
         let mut web_link = None;
+        // What was typed before autocorrect changed it, kept so the
+        // change goes as an undo step of its own.
+        let mut typed_as = None;
         // Letters typed in a font with another script at the places of
         // Latin ones (older Tamil fonts) are that script's: capitals and
         // quotes would change them into other letters (#1358).
@@ -1079,6 +1116,7 @@ impl App {
                     .take_while(|(x, y)| x == y)
                     .count();
                 if common >= skip {
+                    typed_as = Some((spans.clone(), caret));
                     let tail: String = fixed.chars().skip(common).collect();
                     let common = common - skip;
                     spans_delete(&mut spans, common, caret);
@@ -1087,7 +1125,16 @@ impl App {
                 }
             }
         }
-        self.set_edit_spans(spans);
+        // A correction is a step of its own after the typing, so Undo
+        // takes back the correction alone and leaves what was typed (the
+        // capital went with the word's letters, #5816).
+        if let Some((typed, at)) = typed_as {
+            self.set_edit_spans(typed);
+            self.set_caret(at, false);
+            self.set_edit_spans_as(spans, AUTOCORRECT_STEP, false);
+        } else {
+            self.set_edit_spans(spans);
+        }
         self.set_caret(caret, false);
         if let Some(te) = self.text_edit.as_mut() {
             te.goal_x = None;
@@ -1293,6 +1340,33 @@ impl App {
             b = (idx + 1).min(text.len());
         }
         if let Some(te) = self.text_edit.as_mut() {
+            te.anchor = a;
+            te.caret = b;
+        }
+    }
+
+    /// Select the paragraph around the character index `idx` (triple
+    /// click); with that paragraph already selected, all the text (the
+    /// click after it, which egui also counts as a triple click).
+    pub fn text_select_paragraph_at(&mut self, idx: usize) {
+        let text: Vec<char> = self.edit_text().chars().collect();
+        let idx = idx.min(text.len());
+        let breaks = |c: char| c == '\n' || c == '\r' || c == '\u{2029}';
+        let mut a = idx;
+        while a > 0 && !text.get(a - 1).is_some_and(|c| breaks(*c)) {
+            a -= 1;
+        }
+        let mut b = idx;
+        while b < text.len() && !breaks(text[b]) {
+            b += 1;
+        }
+        let Some(te) = self.text_edit.as_mut() else {
+            return;
+        };
+        if (te.anchor.min(te.caret), te.anchor.max(te.caret)) == (a, b) {
+            te.anchor = 0;
+            te.caret = text.len();
+        } else {
             te.anchor = a;
             te.caret = b;
         }
@@ -1712,13 +1786,60 @@ impl App {
         let Some(te) = self.text_edit.as_ref() else {
             return Vec::new();
         };
-        let text = self.edit_text();
+        self.misspelled_marks_of(te.shape, &self.edit_text())
+    }
+
+    /// Options > Text > Spelling > Underline in every text (#5822): the
+    /// underlines of the misspelled words of every text on the page in
+    /// view, whatever tool is in use, the text being typed left out (it
+    /// has its own). Worked out once per drawing revision and page; only
+    /// drawn on screen, never printed or exported.
+    pub fn page_misspelled_marks(&self) -> std::rc::Rc<Vec<(Point, Point, f64)>> {
+        let prefs = &self.settings.spelling;
+        if !prefs.underline_misspelled || !prefs.underline_every_text {
+            return Default::default();
+        }
+        let editing = self.text_edit.as_ref().map(|t| t.shape);
+        let key = (self.engine.instance(), self.engine.revision(), self.page, editing);
+        if let Some((k, marks)) = self.page_spelling_marks.borrow().as_ref() {
+            if *k == key {
+                return marks.clone();
+            }
+        }
+        fn texts(s: &Shape, out: &mut Vec<(ShapeId, String)>) {
+            if !s.visible {
+                return;
+            }
+            match &s.kind {
+                ShapeKind::Text { spans, .. } => out.push((s.id, spans_text(spans))),
+                ShapeKind::Group { children } => children.iter().for_each(|c| texts(c, out)),
+                ShapeKind::ClipFrame { contents, .. } => contents.iter().for_each(|c| texts(c, out)),
+                _ => {}
+            }
+        }
+        let mut found = Vec::new();
+        for l in self.page_layers().into_iter().filter(|l| l.visible) {
+            l.shapes.iter().for_each(|s| texts(s, &mut found));
+        }
+        let mut marks = Vec::new();
+        for (id, text) in found.into_iter().filter(|(id, _)| Some(*id) != editing).take(2000) {
+            marks.extend(self.misspelled_marks_of(id, &text));
+        }
+        let marks = std::rc::Rc::new(marks);
+        *self.page_spelling_marks.borrow_mut() = Some((key, marks.clone()));
+        marks
+    }
+
+    /// The underlines of the misspelled words of the text object `id`
+    /// whose characters are `text` (#4539, #5822).
+    fn misspelled_marks_of(&self, id: ShapeId, text: &str) -> Vec<(Point, Point, f64)> {
+        let prefs = &self.settings.spelling;
         let ranges =
-            crate::spell::misspelled_ranges(&text, prefs.ignore_digits, prefs.ignore_capitals);
+            crate::spell::misspelled_ranges(text, prefs.ignore_digits, prefs.ignore_capitals);
         if ranges.is_empty() {
             return Vec::new();
         }
-        let Some((layout, to_page)) = self.text_layout_of(te.shape) else {
+        let Some((layout, to_page)) = self.text_layout_of(id) else {
             return Vec::new();
         };
         let mut out = Vec::new();
@@ -3516,6 +3637,59 @@ mod tests {
         );
     }
 
+    /// #6306: Shift+Delete cuts the selected characters off Windows too
+    /// (the windowing layer gives it as a cut only there); it deleted
+    /// them and nothing could be pasted. Ctrl+Insert copies.
+    #[test]
+    fn shift_delete_cuts_and_ctrl_insert_copies_everywhere() {
+        let mut app = text_with_red_cd_and_bcde_selected();
+        let ctx = crate::theme::ui_context();
+        let key = |key: egui::Key, modifiers: egui::Modifiers| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        };
+        let send = |app: &mut App, events: Vec<egui::Event>| {
+            let mut input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 600.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            crate::interaction::clipboard_keys(&mut input, false);
+            let mut out = ctx.run_ui(input, |ui| app.text_keyboard(ui.ctx()));
+            out.textures_delta.clear();
+        };
+        send(&mut app, vec![key(egui::Key::Delete, egui::Modifiers::SHIFT)]);
+        assert_eq!(app.edit_text(), "af", "cut");
+        send(&mut app, vec![key(egui::Key::V, egui::Modifiers::COMMAND)]);
+        assert_eq!(app.edit_text(), "abcdef", "the cut characters paste back");
+        assert_eq!(
+            char_fills(&app).get(2).cloned(),
+            Some(('c', Some(Fill::Solid(Color::rgb8(255, 0, 0))))),
+            "with their colour"
+        );
+        // Ctrl+Insert copies the selection; Delete alone still deletes.
+        app.text_move(CaretMove::LineStart, false);
+        app.text_move(CaretMove::Right, true);
+        send(&mut app, vec![key(egui::Key::Insert, egui::Modifiers::COMMAND)]);
+        send(&mut app, vec![key(egui::Key::Delete, egui::Modifiers::NONE)]);
+        assert_eq!(app.edit_text(), "bcdef");
+        send(&mut app, vec![key(egui::Key::V, egui::Modifiers::COMMAND)]);
+        assert_eq!(app.edit_text(), "abcdef", "copied before");
+        // On Windows the layer already turned them into requests.
+        let mut raw = egui::RawInput {
+            events: vec![key(egui::Key::Delete, egui::Modifiers::SHIFT)],
+            ..Default::default()
+        };
+        crate::interaction::clipboard_keys(&mut raw, true);
+        assert!(matches!(raw.events[0], egui::Event::Key { .. }));
+    }
+
     /// Characters copied while editing and pasted with the Pick tool
     /// make a text of them with their colours (#1378); they replace the
     /// objects copied before, also where the clipboard cannot be read
@@ -3704,6 +3878,155 @@ mod tests {
         );
     }
 
+    /// #6066: typing new lines in a paragraph frame that grows with its
+    /// text (Options > Text > Frames grow with their text) keeps the
+    /// overlay's background: the page is not drawn again for each line,
+    /// the frame's height and origin changing as it grows.
+    #[test]
+    fn typing_lines_in_a_growing_frame_keeps_the_overlay() {
+        if !fonts_available() {
+            return;
+        }
+        let mut app = App::headless();
+        tracedraw_text::install();
+        app.settings.autocorrect.enabled = false;
+        app.settings.text_frames_grow = true;
+        let bg = app
+            .new_shape(ShapeKind::Rect {
+                rect: Rect::new(5.0, 5.0, 180.0, 180.0),
+                radius: 0.0,
+                corners: None,
+            })
+            .expect("backdrop shape");
+        app.run(Command::SetFill {
+            shapes: vec![bg],
+            fill: Fill::Solid(Color::rgb8(220, 230, 240)),
+        });
+        let ctx = crate::theme::ui_context();
+        app.zoom_to_page();
+        overlay_frame(&ctx, &mut app);
+        app.start_text(
+            Point::new(30.0, 100.0),
+            Some(tracedraw_core::geometry::Size::new(60.0, 8.0)),
+        );
+        app.text_insert("First");
+        overlay_frame(&ctx, &mut app);
+        let id = app.text_edit.as_ref().expect("editing").shape;
+        let height = |app: &App| match &app.doc().find_shape(id).expect("text").kind {
+            ShapeKind::Text { frame: Some(f), .. } => f.height,
+            _ => panic!("a frame"),
+        };
+        let renders = app.raster.borrow().render_count();
+        let bg_rev = app
+            .text_edit_overlay
+            .borrow()
+            .session
+            .as_ref()
+            .expect("overlay")
+            .bg_revision;
+        let h0 = height(&app);
+        for line in ["\nSecond", "\nThird", "\nFourth", "\nFifth"] {
+            app.text_insert(line);
+            overlay_frame(&ctx, &mut app);
+            let ov = app.text_edit_overlay.borrow();
+            let sess = ov.session.as_ref().expect("overlay kept");
+            assert_eq!(sess.bg_revision, bg_rev, "{line:?}");
+        }
+        assert!(height(&app) > h0 + 1.0, "the frame grew");
+        assert_eq!(app.raster.borrow().render_count(), renders, "no page drawn again");
+    }
+
+    /// #6079: typing or erasing a letter in a long paragraph uploads only
+    /// the part of the overlay that changed, and the texture, patched
+    /// that way, holds the same pixels as a full render.
+    #[test]
+    fn typing_uploads_only_the_changed_part_of_the_overlay() {
+        if !fonts_available() {
+            return;
+        }
+        let mut app = App::headless();
+        tracedraw_text::install();
+        app.settings.autocorrect.enabled = false;
+        let ctx = crate::theme::ui_context();
+        app.zoom_to_page();
+        overlay_frame(&ctx, &mut app);
+        app.start_text(
+            Point::new(20.0, 200.0),
+            Some(tracedraw_core::geometry::Size::new(150.0, 80.0)),
+        );
+        app.text_insert("Lines of words to fill the frame.\nA second line here.\nAnd a third one");
+        let frame = |app: &mut App| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 700.0))),
+                ..Default::default()
+            };
+            ctx.run_ui(input, |ui| crate::ui::root(app, ui)).textures_delta
+        };
+        frame(&mut app).clear();
+        frame(&mut app).clear();
+        let cached = |app: &App| {
+            let ov = app.text_edit_overlay.borrow();
+            let c = ov.cached.as_ref().expect("overlay");
+            (c.texture.id(), std::sync::Arc::clone(&c.image))
+        };
+        let (id, first) = cached(&app);
+        let mut mirror = (*first).clone();
+        let [w, h] = mirror.size;
+        let mut partial = 0;
+        for step in 0..4 {
+            if step < 2 {
+                app.text_insert("x");
+            } else {
+                app.text_delete_backward();
+            }
+            let mut delta = frame(&mut app);
+            for (tid, deltas) in &delta.set {
+                if *tid != id {
+                    continue;
+                }
+                for d in deltas {
+                    let egui::ImageData::Color(img) = &d.image;
+                    match d.pos {
+                        None => mirror = (**img).clone(),
+                        Some([x, y]) => {
+                            partial += 1;
+                            let [sw, sh] = img.size;
+                            assert!(sw * sh < w * h / 4, "a small part: {sw}x{sh} of {w}x{h}");
+                            for row in 0..sh {
+                                let at = (y + row) * w + x;
+                                mirror.pixels[at..at + sw].copy_from_slice(&img.pixels[row * sw..(row + 1) * sw]);
+                            }
+                        }
+                    }
+                }
+            }
+            delta.clear();
+            let (now_id, now) = cached(&app);
+            assert_eq!(now_id, id);
+            assert_eq!(mirror.size, now.size);
+            assert!(mirror.pixels == now.pixels, "step {step}: the patched texture matches the render");
+        }
+        assert!(partial >= 3, "typing and erasing sent parts, not whole images ({partial})");
+        // Two letters typed, two erased: back to the first picture.
+        assert!(mirror.pixels == first.pixels);
+    }
+
+    #[test]
+    fn changed_box_bounds_every_changed_pixel() {
+        let img = |px: &[(usize, usize)]| {
+            let mut i = egui::ColorImage::new([8, 6], vec![egui::Color32::TRANSPARENT; 48]);
+            for &(x, y) in px {
+                i.pixels[y * 8 + x] = egui::Color32::RED;
+            }
+            i
+        };
+        let a = img(&[]);
+        assert_eq!(changed_box(&a, &a), None);
+        assert_eq!(changed_box(&a, &img(&[(3, 2)])), Some([3, 2, 4, 3]));
+        assert_eq!(changed_box(&img(&[(1, 4)]), &img(&[(6, 1)])), Some([1, 1, 7, 5]));
+        assert_eq!(changed_box(&a, &img(&[(0, 0), (7, 5)])), Some([0, 0, 8, 6]));
+    }
+
     /// A window frame for the overlay tests.
     fn overlay_frame(ctx: &egui::Context, app: &mut App) {
         let input = egui::RawInput {
@@ -3838,6 +4161,85 @@ mod tests {
         }
         drop(held);
     }
+
+    /// #5814: typed on until its box reaches an object above it, the text
+    /// is drawn with the whole page again; until that picture is drawn
+    /// (a while on a full page) the last letters drawn stay over the page
+    /// without the text, so the text does not vanish and come back.
+    #[test]
+    fn a_text_grown_under_an_object_above_stays_until_the_page_is_drawn() {
+        if !fonts_available() {
+            return;
+        }
+        let mut app = App::headless();
+        let ctx = crate::theme::ui_context();
+        let (_, text) = finished_text_over_backdrop(&mut app, &ctx);
+        let b = app.doc().find_shape(text).expect("text").bounds();
+        app.new_shape(ShapeKind::Rect {
+            rect: Rect::new(b.x1 + 20.0, b.y0, b.x1 + 40.0, b.y1),
+            radius: 0.0,
+            corners: None,
+        })
+        .expect("an object beside the text, above it");
+        overlay_frame(&ctx, &mut app);
+        app.begin_text_edit(text);
+        let bg = |app: &App| {
+            app.text_edit_overlay
+                .borrow()
+                .session
+                .as_ref()
+                .map(|s| s.bg_revision)
+        };
+        for _ in 0..200 {
+            overlay_frame(&ctx, &mut app);
+            if bg(&app).is_some() && app.raster.borrow().shown_revision() == bg(&app) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let bg_rev = bg(&app).expect("typed with the overlay");
+        assert_eq!(app.raster.borrow().shown_revision(), Some(bg_rev));
+        app.text_insert("W");
+        overlay_frame(&ctx, &mut app);
+        assert!(app.text_edit_overlay.borrow().session.is_some());
+        let hold = std::sync::Arc::new(std::sync::Mutex::new(()));
+        app.raster.borrow_mut().hold_renders(hold.clone());
+        let held = hold.lock().expect("hold");
+        for _ in 0..30 {
+            app.text_insert("W");
+            overlay_frame(&ctx, &mut app);
+        }
+        assert!(
+            app.text_edit_overlay.borrow().session.is_none(),
+            "the text's box reached the object above"
+        );
+        assert_eq!(
+            app.raster.borrow().shown_revision(),
+            Some(bg_rev),
+            "the page with the text is still on its way"
+        );
+        assert!(
+            app.text_edit_overlay.borrow().cached.is_some(),
+            "the text drawn last still shows"
+        );
+        drop(held);
+        for _ in 0..400 {
+            overlay_frame(&ctx, &mut app);
+            if app.raster.borrow().shown_revision() == Some(app.engine.revision()) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(
+            app.raster.borrow().shown_revision(),
+            Some(app.engine.revision())
+        );
+        overlay_frame(&ctx, &mut app);
+        assert!(
+            app.text_edit_overlay.borrow().cached.is_none(),
+            "the page with the text drawn, the old letters go"
+        );
+    }
 }
 
 /// The first letter of `text` is of a script written from right to left
@@ -3899,9 +4301,45 @@ struct OverlayKey {
     interim: bool,
 }
 
+/// The smallest box `[x0, y0, x1, y1)` holding every pixel that differs
+/// between two images of the same size, `None` when none does (#6079).
+fn changed_box(old: &egui::ColorImage, new: &egui::ColorImage) -> Option<[usize; 4]> {
+    let [w, h] = new.size;
+    if old.size != new.size || w == 0 {
+        return (w > 0 && h > 0).then_some([0, 0, w, h]);
+    }
+    let rows = |y: usize| (&old.pixels[y * w..(y + 1) * w], &new.pixels[y * w..(y + 1) * w]);
+    let y0 = (0..h).find(|&y| rows(y).0 != rows(y).1)?;
+    let y1 = (y0..h).rev().find(|&y| rows(y).0 != rows(y).1)? + 1;
+    let (mut x0, mut x1) = (w, 0);
+    for y in y0..y1 {
+        let (a, b) = rows(y);
+        if let Some(first) = (0..x0).find(|&x| a[x] != b[x]) {
+            x0 = first;
+        }
+        if let Some(last) = (x1..w).rev().find(|&x| a[x] != b[x]) {
+            x1 = last + 1;
+        }
+    }
+    Some([x0, y0, x1.max(x0 + 1), y1])
+}
+
+/// The overlay's pixels kept to compare the next render with, up to
+/// 16 MiB; a larger overlay keeps none and is sent whole each time.
+fn kept_snapshot(image: std::sync::Arc<egui::ColorImage>) -> std::sync::Arc<egui::ColorImage> {
+    if image.pixels.len() * 4 <= 16 << 20 {
+        image
+    } else {
+        std::sync::Arc::new(egui::ColorImage::new([0, 0], Vec::new()))
+    }
+}
+
 struct CachedOverlay {
     key: OverlayKey,
     texture: egui::TextureHandle,
+    /// The pixels last sent to `texture`, so a new render uploads only
+    /// the part that changed (#6079).
+    image: std::sync::Arc<egui::ColorImage>,
     page_rect: Rect,
     bg_revision: u64,
 }
@@ -4259,9 +4697,20 @@ impl App {
                 && self.view_mode != crate::app::ViewMode::Pixels
                 && self.render_focus().is_none()
                 && ov.cached.as_ref().is_some_and(|c| {
+                    // Typed on while the overlay stepped aside (the
+                    // text's box reached an object above it): the page
+                    // shown is still the one without the text, so the
+                    // letters drawn last stay over it until the page
+                    // with the text is drawn, or the text vanished
+                    // meanwhile, a flicker at each step aside on a full
+                    // page (#5814).
+                    let typed_on = self.text_edit.as_ref().is_some_and(|te| {
+                        te.shape == c.key.shape
+                            && self.engine.unchanged_except(c.key.shape, c.key.revision)
+                    });
                     c.key.instance == self.engine.instance()
                         && c.key.page == self.page
-                        && c.key.revision == self.engine.revision()
+                        && (c.key.revision == self.engine.revision() || typed_on)
                         && shown_rev == Some(c.bg_revision)
                 });
             if keep {
@@ -4388,9 +4837,27 @@ impl App {
         {
             ov.overlay_renders += 1;
         }
+        let image = std::sync::Arc::new(image);
         match &mut ov.cached {
             Some(c) => {
-                c.texture.set(image, egui::TextureOptions::LINEAR);
+                if c.image.size == image.size {
+                    // The same size: only the pixels that changed go up,
+                    // erased letters included; none when nothing did.
+                    if let Some([x0, y0, x1, y1]) = changed_box(&c.image, &image) {
+                        if [x1 - x0, y1 - y0] == image.size {
+                            c.texture.set(std::sync::Arc::clone(&image), egui::TextureOptions::LINEAR);
+                        } else {
+                            c.texture.set_partial(
+                                [x0, y0],
+                                image.region_by_pixels([x0, y0], [x1 - x0, y1 - y0]),
+                                egui::TextureOptions::LINEAR,
+                            );
+                        }
+                    }
+                } else {
+                    c.texture.set(std::sync::Arc::clone(&image), egui::TextureOptions::LINEAR);
+                }
+                c.image = kept_snapshot(image);
                 c.key = okey;
                 c.page_rect = sub_page_rect;
                 c.bg_revision = bg_revision;
@@ -4399,10 +4866,11 @@ impl App {
                 let texture =
                     painter
                         .ctx()
-                        .load_texture("edited-text", image, egui::TextureOptions::LINEAR);
+                        .load_texture("edited-text", std::sync::Arc::clone(&image), egui::TextureOptions::LINEAR);
                 ov.cached = Some(CachedOverlay {
                     key: okey,
                     texture,
+                    image: kept_snapshot(image),
                     page_rect: sub_page_rect,
                     bg_revision,
                 });
