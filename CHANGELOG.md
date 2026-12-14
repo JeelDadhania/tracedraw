@@ -6,6 +6,7 @@ full, row-by-row status.
 
 ## Unreleased
 
+- Missing Fonts: a family a `.cdr` file names with "Regular" ("Genora Sans Regular", how the file names the regular face of a family) is the installed family, not a missing font; the dialog listed it and a stand-in drew its text.
 - Options: an Advanced mode box at the top of the Options. Off, the pages show the everyday settings and leave out the extra ones, the speed tweaks and the Context Menus and AI pages; on, they show everything as before. A hidden setting keeps its value, and the search still finds it, marked Advanced mode, and opens it with the mode turned on. New installations start with it off; an upgrade from a version without the box starts with it on.
 - Fix: 3-Point Curve: Ctrl held at the third click draws the bow again, the arc of the circle through the three points, as before Shift became the key that constrains lines being drawn; Shift (the constrain key) still draws it too (#6242).
 - Fix: .cdr save, version 21 and later: a skewed rectangle with round, scalloped or chamfered corners stays a rectangle with editable corners instead of becoming a curve (#1238).
